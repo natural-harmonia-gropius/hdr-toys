@@ -290,8 +290,8 @@
 //!WHEN enable_metering 0 > max_pq_y 0 > ! scene_max_r 0 > scene_max_g 0 > + scene_max_b 0 > + ! * force_metering + * preview_metering +
 //!DESC metering (intensity map)
 
-// Keep the peak-metadata test aligned with resolve_metering_metrics().
-// Preview runs the metering chain without selecting its results for normal output.
+// Keep the peak-metadata test aligned with measured_metering_enabled().
+// Preview can request a map independently of the normal output policy.
 // BIND METERING gates consumers on the availability of the current map.
 // WHEN is evaluated before BIND; do not query a conditionally absent texture.
 // Keep the shader directive marker (two slashes followed by an exclamation
@@ -335,9 +335,9 @@ float metering_max_rgb(vec3 rgb) {
     return metering_code(max(max(rgb.r, rgb.g), rgb.b));
 }
 
-// METERING is a 2-component texture: .x carries the metering intensity,
-// .y the maximum RGB channel in PQ. Downstream passes read only .xy; the
-// .zw written here and by the blur pair are dropped by the format.
+// METERING stores PQ of linear Rec. 2020 luminance in .x and PQ of the
+// largest linear RGB channel in .y. The resampling and optional blur
+// operate in PQ on both channels. Only .xy are stored.
 vec4 hook() {
     vec3 rgb = HOOKED_tex(HOOKED_pos).rgb;
     return vec4(
@@ -484,8 +484,9 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 // One workgroup produces a 16x16 tile, including both separable directions.
 // Clamp the source halo before filtering and keep the horizontal intermediate
 // in shared FP32 memory, avoiding a second dispatch and intermediate texture.
-// Sigma is 1.25^(level - 1), truncated at ceil(3 * sigma). The normalized
-// coefficients below are evaluated in FP64 and rounded to shader floats.
+// Sigma in analysis texels is 1.25^(level - 1), with radius ceil(3 * sigma).
+// Normalize the truncated Gaussian so the center tap plus twice the sum
+// of the remaining taps equals one in each direction.
 // DEFINE specializes the array extents and removes inactive kernel branches.
 // Keep filter_horizontal and filter_vertical coefficients synchronized.
 
@@ -703,12 +704,8 @@ float sanitize_bounded(float value, float lower_bound, float upper_bound) {
     return value > lower_bound ? min(value, upper_bound) : lower_bound;
 }
 
-// The sanitizer is part of the conversion rather than a precondition checked at
-// the call site: NaN and out-of-range values must not reach the float-to-uint
-// conversion, whose result is undefined there and differs by backend (D3D
-// converts NaN to zero, Vulkan leaves it to the driver). Same shape as
-// pq_to_uint, matrix_zone_value_code and histogram_interval_bounds.
-// Quantization scale for PQ12 intensity statistics.
+// Round sanitized PQ to a 12-bit code, then group four codes per histogram
+// bin. Sanitize before conversion so every input to uint() is in range.
 const float METERING_CODE_SCALE = 4095.0;
 
 uint to_uint(float x) {
@@ -758,9 +755,9 @@ void accumulate_workgroup_metering(vec4 intensities, vec4 maxima) {
     atomicAdd(shistogram[to_histogram_bin(intensities.z)], 1u);
     atomicAdd(shistogram[to_histogram_bin(intensities.w)], 1u);
     float maximum = max(max(maxima.x, maxima.y), max(maxima.z, maxima.w));
-    // Keep NaN and negative zero out of the integer ordering: their patterns
-    // sort above every finite value in [0, 1]. Non-negative finite floats have
-    // the same ordering as their uint bit patterns, retaining full precision.
+    // atomicMax compares uint bit patterns. Sanitize to positive finite
+    // values or +0 so the bit order matches the float order. metered_max_rgb
+    // keeps this bit representation and is decoded with uintBitsToFloat.
     maximum = sanitize_bounded(maximum, 0.0, 1.0);
     atomicMax(
         smax_rgb,
@@ -782,22 +779,21 @@ void merge_workgroup_histogram(uint tid) {
 }
 
 
-// Each 32x32 source tile also supplies one 16x16 matrix zone. Keep the
-// filtered zone sample: averaging the histogram's FP32 texelFetch results
-// differs from hardware FP16 filtering near histogram thresholds.
-// The uniform gate below preserves the former matrix pass's scheduling.
+// Each workgroup covers 32x32 texels of the 512x288 map for the global
+// histogram and takes one filtered sample per lane for a 16x16 matrix zone.
+// Keep the filtered sampling path for the zone. Its rounding can move
+// samples between bins if replaced with an average of texelFetch results.
 
-// A 256x144 analysis grid maps exactly to 16x9 workgroups. Each workgroup
-// builds a compact histogram for one image zone, then publishes a robust mean
-// and its P10-P90 spread for the matrix reduction below.
+// The 16x9 zones each publish a trimmed mean in PQ and the P90 minus P10
+// bin distance divided by 63 for the matrix reduction.
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
 const uint MATRIX_ZONE_SAMPLE_COUNT = 16u * 16u;
 const uint MATRIX_ZONE_HISTOGRAM_SIZE = 64u;
 
-// Use 9 low bits for the count and 23 high bits for the sum.
-// Each sample contributes a 15-bit PQ value; a bin holds at most 256 samples.
+// Each bin packs the count in 9 low bits and the sum in 23 high bits.
+// The zone has at most 256 samples and 256 * 32767 fits in the sum field.
 const uint MATRIX_ZONE_COUNT_BITS = 9u;
 const uint MATRIX_ZONE_COUNT_MASK =
     (1u << MATRIX_ZONE_COUNT_BITS) - 1u;
@@ -824,8 +820,6 @@ shared uint zone_low_bin;
 shared uint zone_high_bin;
 
 uint matrix_zone_value_code(float value) {
-    // Reject NaN before the float-to-uint conversion per the file-wide
-    // sanitizer contract: a NaN here is undefined in the uint domain.
     return uint(sanitize_bounded(value, 0.0, 1.0) *
                 MATRIX_ZONE_VALUE_SCALE + 0.5);
 }
@@ -882,8 +876,7 @@ uint retained_count(
     return last > first ? last - first : 0u;
 }
 
-// A percentile of the declared sample count, floored at one sample so a
-// percentile that rounds to zero still selects a bin instead of none.
+// Round up to a one-based rank with a minimum of one.
 uint percentile_target(uint sample_count, float percentile) {
     return max(uint(ceil(float(sample_count) * percentile)), 1u);
 }
@@ -942,9 +935,8 @@ void publish_matrix_zone(uint tid, uint zone_index) {
     barrier();
 
     if (tid == 0u) {
-        // Keep the original contribution expression and accumulation order:
-        // moving float intermediates into shared memory changes contraction
-        // differently in Vulkan and D3D11 shader compilers.
+        // Sum bin contributions serially in bin order. Reassociation or
+        // storing the intermediate contributions can change rounding.
         float sum = 0.0;
         for (uint i = 0u; i < MATRIX_ZONE_HISTOGRAM_SIZE; i++) {
             uint packed = zone_histogram[i];
@@ -1010,7 +1002,7 @@ void hook() {
 //!COMPUTE 256 1 256 1
 //!DESC metering (statistics reduction)
 
-// One just-noticeable difference step on the PQ scale.
+// Nominal PQ code-distance unit used by metering thresholds.
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
@@ -1022,12 +1014,10 @@ const uint METERING_REDUCTION_SIZE = 256u;
 const uint METERING_BINS_PER_THREAD = 4u;
 const uint METERING_SAMPLE_COUNT = 512u * 288u;
 
-// The percentile family: BLACK and WHITE locate the extrema histogram
-// positions, MEDIAN and DIFFUSE_WHITE characterize the content-white range,
-// and the average trim removes the same fraction from each tail.
-// A robust white point constrains automatic exposure without allowing one
-// unstable highlight sample to move the whole frame. The maximum RGB channel
-// is measured separately to define the tone-curve endpoint.
+// P0.5 and P99.5 define the robust intensity range. Store each as the
+// outer 12-bit code of its bin, and use representative codes for P50 and
+// P80. The mean trims both tails. P99.5 constrains exposure, while the
+// separately measured maximum RGB channel sets the curve's input white.
 const float METERING_BLACK_PERCENTILE = 0.005;
 const float METERING_WHITE_PERCENTILE = 0.995;
 const float METERING_MEDIAN_PERCENTILE = 0.50;
@@ -1166,8 +1156,6 @@ float sanitize_bounded(float value, float lower_bound, float upper_bound) {
 }
 
 uint pq_to_uint(float value) {
-    // Reject NaN before the float-to-uint conversion per the file-wide
-    // sanitizer contract: a NaN here is undefined in the uint domain.
     return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
@@ -1466,8 +1454,7 @@ uint find_percentile_bin(
     return first + METERING_BINS_PER_THREAD - 1u;
 }
 
-// A percentile of the declared sample count, floored at one sample so a
-// percentile that rounds to zero still selects a bin instead of none.
+// Round up to a one-based rank with a minimum of one.
 uint percentile_target(uint sample_count, float percentile) {
     return max(uint(ceil(float(sample_count) * percentile)), 1u);
 }
@@ -1637,15 +1624,16 @@ void hook() { reduce_metering_statistics(); }
 //!WHEN temporal_stable_duration 0 >
 //!DESC metering (scene adaptation)
 
-// Before-observation changepoints, diagonal known-variance Gaussian DSM.
+// Online changepoint detection with diffusion score matching (DSM) and a
+// diagonal Gaussian model with known observation variance. A new-shot
+// hypothesis begins immediately before the current observation.
 // https://proceedings.mlr.press/v202/altamirano23a.html
 //
-// The new-shot prior is fitted to shot-mean statistics in the eigenbasis of
-// their covariance: mu_w = U^T mu and precision = 1/eigenvalue. The rotation
-// keeps the observation noise isotropic, so the DSM update stays diagonal.
-// These constants are a first calibration from the first half of the
-// validation film; recalibrate on a multi-film corpus before treating them
-// as content-independent.
+// The prior uses shot-mean statistics rotated into their covariance
+// eigenbasis. Each axis stores inverse variance as precision and
+// precision times mean as information. Isotropic observation noise
+// stays diagonal under the rotation. The empirical prior was calibrated
+// on the first half of one film.
 const uint DSM_CAPACITY = 32u;
 const float DSM_SIGMA_SQUARED = 0.0625;
 // Diffusion scale in the rotated observation coordinates; independent of
@@ -1664,8 +1652,8 @@ const mat4 DSM_PRIOR_ROTATION = mat4(
     vec4(-0.5870, 0.6370, 0.1510, -0.4763)
 );
 const float DSM_MATRIX_IMPUTATION_Z = 0.02433227;
-// A broad N(0,9) component keeps cuts to unusual shots detectable; the
-// empirical core alone would saturate both hypotheses at the outlier floor.
+// A broad zero-mean Gaussian with variance 9 per axis gives unusual new
+// shots an alternative to the narrower empirical prior.
 const float DSM_PRIOR_BROAD_WEIGHT = 0.1;
 const float DSM_PRIOR_BROAD_VARIANCE = 9.0;
 const float DSM_OUTLIER_VARIANCE = 64.0;
@@ -1733,8 +1721,9 @@ void dsm_prepare() {
     }
     dsm_clear_response();
 
-    // BIND supplies current measurements, including those requested by preview.
-    // Metadata invalidates dormant history whenever this pass is disabled.
+    // BIND supplies the current histogram even when only preview requests it.
+    // The metadata pass invalidates history if temporal processing is off
+    // or neither normal output nor preview requests a measurement.
     if (metered_histogram_count == 0u || !dsm_finite(metered_histogram_average) ||
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
         return;
@@ -1749,9 +1738,8 @@ void dsm_prepare() {
                   (float(p50) + 0.5) / 1024.0,
                   (float(p80) + 0.5) / 1024.0,
                   matrix_valid ? metered_matrix_average : 0.5) - 0.5) * 10.0;
-    // The matrix feature is highly correlated with the histogram average.
-    // When it is unavailable, use the conditional mean instead of zero-fill;
-    // the rotation mixes all four dimensions and cannot mask one of them.
+    // Impute a missing matrix average with the histogram average plus a
+    // calibrated offset in scaled feature units, before rotating all axes.
     if (!matrix_valid) {
         dsm_z.w = dsm_z.x + DSM_MATRIX_IMPUTATION_Z;
     }
@@ -1792,9 +1780,8 @@ float dsm_predictive(vec4 prec, vec4 information) {
     return dsm_log_add_exp(normal, dsm_log_outlier);
 }
 
-// Predictive normal for a new shot: empirical core plus a broad component.
-// The broad component preserves the old N(0,9) tail for unusual shots; the
-// core lowers the normalization cost for typical shot changes.
+// Score a new shot under both prior components, adding observation variance
+// to each. Report which component contributes more predictive mass.
 float dsm_prior_log_normal(vec4 w, out bool core) {
     vec4 core_variance = 1.0 / DSM_PRIOR_PRECISION + DSM_SIGMA_SQUARED;
     vec4 core_residual = w - DSM_PRIOR_INFORMATION / DSM_PRIOR_PRECISION;
@@ -1927,10 +1914,9 @@ void dsm_select() {
     scene_short_probability = clamp(short_mass, 0.0, 1.0);
     scene_confirmed_probability = clamp(confirmed_mass, 0.0, 1.0);
     scene_fast_strength = smoothstep(0.20, 0.80, scene_short_probability);
-    // A single-frame new-shot posterior cannot separate a cut from a
-    // one-frame flash once the prior is calibrated to shots rather than to
-    // arbitrary values. Require the second observation; the response layer
-    // already bridges the first new-scene frame.
+    // Declare a cut only after enough posterior mass has survived a
+    // second observation. The exposure layer can react earlier when the
+    // predictive evidence and EV step also meet its protection thresholds.
     scene_hard_cut = scene_confirmed_probability >= DSM_CUT_PROBABILITY ? 1u : 0u;
     dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
 
@@ -2025,15 +2011,12 @@ void hook() {
 //!COMPUTE 1 1
 //!DESC metering (metadata)
 
-// CURVE_TEMPORAL ownership:
-// Metadata owns pts/valid and publishes reset/alpha for the current dispatch.
-// The curve LUT pass owns values and consumes those instructions: reset
-// overwrites history without reading alpha; otherwise alpha blends history.
-// With smoothing enabled and valid history, repeated PTS publishes
-// reset=0, alpha=0 to hold the existing LUT.
+// Metadata owns curve_temporal_pts/valid and publishes the policy for the LUT
+// pass. Reset replaces history, bypass displays the target while preserving
+// history, and the regular path blends history with the target using alpha.
+// A repeat PTS on the regular path uses alpha = 0 to hold valid samples.
+// The LUT pass owns both the history and the current-frame display samples.
 
-// The dynamic-metadata parameters at the top of the file are provided by mpv
-// [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
 
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
@@ -2132,9 +2115,7 @@ float sanitize_metadata_pq(float value) {
 }
 
 float sanitize_metadata_nits(float value) {
-    // Deliberately caps metadata at the PQ mastering range. Values above
-    // 10000 nits cannot reach tone mapping, and leaving them extrapolated
-    // would diverge from the per-pixel LUT path, which is clamped at pw.
+    // Cap metadata at the 10,000 cd/m^2 PQ ceiling used by the forward LUT.
     return sanitize_bounded(value, 0.0, pw);
 }
 
@@ -2159,8 +2140,9 @@ float to_float(uint x) {
 }
 
 struct MeteringMetrics {
-    // maximum is the robust intensity white used by exposure constraints;
-    // max_rgb is the maximum channel value used by the tone curve.
+    // All fields are normalized PQ except the linear blend fraction.
+    // maximum is the intensity white used by exposure constraints. max_rgb
+    // is the channel peak used for the curve's input white.
     float maximum;
     float max_rgb;
     float minimum;
@@ -2279,10 +2261,8 @@ MeteringMetrics resolve_metering_metrics() {
         metrics.average = pq_average;
     } else if (scene_average > 0.0) {
         metrics.average = metadata_nits_to_pq(scene_average);
-    // MaxFALL is the static-metadata fallback for average luminance, but using
-    // it as the exposure anchor produced poor results in practice.
-    // } else if (max_fall > 0.0) {
-    //     metrics.average = pq_eotf_inv(max_fall);
+    // MaxFALL summarizes the brightest frame average across the title.
+    // Without a current average, leave the average unavailable.
     } else {
         metrics.average = 0.0;
     }
@@ -2322,9 +2302,8 @@ float calculate_content_white_exposure(MeteringMetrics metrics) {
     float median = max(pq_eotf(metrics.median), 0.0);
     float diffuse_white = max(pq_eotf(metrics.diffuse_white), 1e-6);
 
-    // P80 represents the frame's bright content without chasing specular
-    // outliers. Cap it at 1.5 times P50 in perceptual Jz lightness so a sparse
-    // bright tail cannot masquerade as the content white.
+    // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
+    // peak, with all three quantities expressed in neutral J lightness.
     float median_j = I_to_J(iz_eotf_inv(median));
     float maximum_j = I_to_J(iz_eotf_inv(pw));
     float content_white_j = min(
@@ -2488,8 +2467,8 @@ float resolve_exposure(MeteringMetrics metrics) {
     return calculate_auto_exposure(metrics);
 }
 
-// Resolve once per metadata pass. Preview may maintain scene diagnostics;
-// only selected measurements may drive normal output.
+// Resolve once per metadata pass. Measured metering and scene response
+// must be enabled for a current observation to affect the output.
 float output_response_weight;
 bool output_scene_cut;
 bool output_scene_current;
@@ -2571,8 +2550,8 @@ float protect_auto_exposure(float filtered, float target, bool automatic) {
     float residual = exposure_pre_step_valid
         ? abs(exposure_pre_step_ev - target)
         : abs(filtered - target);
-    // A target that did not step is a filter still catching up, not a new
-    // shot: do not bypass WoLF merely because the lag exceeds the trigger.
+    // Starting protection requires an EV target step or no previous target.
+    // Filter lag alone is insufficient.
     bool target_step = exposure_target_valid == 0u ||
                        abs(target - exposure_previous_target) >=
                            EXPOSURE_PROTECTION_TARGET_STEP_EV;
@@ -2580,10 +2559,8 @@ float protect_auto_exposure(float filtered, float target, bool automatic) {
                 target_step &&
                 output_change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
                 residual >= EXPOSURE_PROTECTION_TRIGGER_EV;
-    // Hold a first-frame bridge while the filter is still settling. The
-    // target is re-read every frame, so a returning flash follows its own
-    // target instead of staying at the transient level. The hold never
-    // starts on its own: a target that did not step stays filtered.
+    // Extend existing protection while the filter still lags, up to the
+    // frame limit. Display the current target, including a return from a flash.
     bool hold = !output_scene_cut &&
                 output_scene_current &&
                 exposure_pre_step_valid &&
@@ -2633,9 +2610,9 @@ float reset_auto_exposure(float target) {
 // https://arxiv.org/html/2405.05646v2 (equation 17).
 // With s = elapsed PTS / tau, integrate dP/ds = 1 - w^2 P^2 and
 // dx/ds = w^2 P (target - x), holding target, w and tau over this interval.
-// The closed-form update composes exactly for a fixed weight and time scale.
-// Residual-dependent weights are sampled per observation, so different input
-// PTS sequences need not give identical nonlinear trajectories.
+// The closed-form evolution composes for a fixed target, weight and time
+// scale. Sampling the residual-dependent weight per observation and
+// clamping variance can change the result at different frame cadences.
 // Advance the variance history and return the corresponding EV blend gain.
 float update_exposure_wolf_gain(float delta_time, float time_scale, float residual) {
     float tau = max(temporal_stable_duration * time_scale,
@@ -2770,7 +2747,8 @@ void prepare_curve_temporal() {
     }
 
     // Exposure is already filtered: shorten the second ramp during changes.
-    // One coefficient for the entire LUT preserves monotonicity.
+    // One coefficient for the entire LUT preserves monotonicity when both
+    // the target and history curves are monotone.
     float time_scale = output_temporal_time_scale(
         CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE
     );
@@ -2796,8 +2774,8 @@ void apply_exposure_to_range(inout MeteringMetrics metrics, float scale) {
 void publish_metering_metadata(MeteringMetrics metrics) {
     exposed_max_i = metrics.max_rgb;
     exposed_min_i = metrics.minimum;
-    // All 1024 curve samples share these exposed, output-bounded endpoints.
-    // Convert PQ to J once in this single-invocation metadata pass.
+    // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
+    // The input range includes the output black and white anchors.
     input_max_j = max(
         I_to_J(iz_eotf_inv(pq_eotf(exposed_max_i))), output_max_j
     );
@@ -2812,8 +2790,9 @@ void publish_input_metering_metadata(MeteringMetrics metrics) {
     input_avg_i = metrics.average;
 }
 
-// Extend the reverse LUT above neutral white for H-K-compensated lightness.
-// The margin scales with hk_effect_compensate_scaling.
+// Give the reverse LUT extra Jhk range above neutral white. The margin is
+// 0.0096 lightness units at full H-K compensation. For ordered black and
+// white anchors, use a contrast ratio of at least 1, or 0 for zero black.
 const float REVERSE_LUT_HK_LIGHTNESS_MARGIN = 0.0096;
 
 void publish_output_lightness_range() {
@@ -2984,10 +2963,9 @@ vec3 Iab_to_LMS(vec3 Iab) {
     return Iab * M;
 }
 
-// Optimized matrices for the Jzazbz LMS-to-I conversion.
+// The optimized LMS-to-Iab pair uses the encoded M channel for I.
+// The forward and inverse matrices use the same zero-offset convention.
 // [A Uniform and Hue Linear Color Space for Perceptual Image Processing Including HDR and Wide Gamut Image Signal](https://doi.org/10.2352/ISSN.2169-2629.2017.25.264)
-// ZCAM defines I_z = G' - ε, where ε = 3.7035226210190005e-11.
-// However, it appears we do not need it.
 // [ZCAM, a colour appearance model based on a high dynamic range uniform colour space](https://doi.org/10.1364/OE.413659)
 vec3 LMS_to_Iab_optimized(vec3 LMS) {
     const mat3 M = mat3(
@@ -3028,7 +3006,6 @@ float hke_fh_nayatani(
     float q = k1 +
         k2 * cos(h) + k3 * cos(2.0 * h) + k4 * cos(3.0 * h) + k5 * cos(4.0 * h) +
         k6 * sin(h) + k7 * sin(2.0 * h) + k8 * sin(3.0 * h) + k9 * sin(4.0 * h);
-    // flipped
     return -q;
 }
 
@@ -3284,14 +3261,13 @@ float evaluate_tone_curve(float x) {
     return x;
 }
 
-// LUT atlas layout: a flattened 65^3 RGB-to-Jab LUT, a 129x65x65
-// Jab-to-RGB LUT, and one 1024-point curve row. The reverse LUT stores its
-// higher-resolution Jhk axis in atlas rows and spans the output Rec.2020 cube,
-// while a/b share the flattened axis to keep the atlas 65^2 texels wide. The
-// neutral tone curve retains its narrower J range.
-// Each pass owns its GLSL constants. Keep the same names and derivations in
-// the consumers; astra-lab checks their agreement and the header allocations.
-// Both flattened color LUTs share a row width.
+// LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
+// The reverse LUT uses x = a_index + 65*b_index and rows 65..193 for Jhk.
+// Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
+// ratios. Row 194 stores 1024 neutral-curve samples at J = index / 1023.
+// Keep the matching dimensions, offsets and shapers in the chroma boundary,
+// tone mapping, vectorscope and histogram passes in sync. Size the
+// CURVE_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -3304,8 +3280,8 @@ const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
 const int CURVE_ROW = LAB_TO_RGB_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
 const int CURVE_SIZE = 1024;
 
-// LAB chroma-coordinate shaper: the scale concentrates precision near neutral,
-// while the limits define the representable ranges of the a/L and b/L ratios.
+// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// neutral. The limits bound the two representable ratios independently.
 const float AB_RATIO_SCALE = 0.25;
 const float A_RATIO_LIMIT = 2.5;
 const float B_RATIO_LIMIT = 3.0;
@@ -3379,8 +3355,8 @@ bool finite_float(float value) {
 float stabilize_curve_value(int index, float target) {
     if (curve_temporal_bypass > 0u) {
         float value = finite_float(target) ? target : 0.0;
-        // Publish the curve actually displayed without overwriting the
-        // recoverable history used after a flash or a confirmed cut.
+        // Publish the current display samples. Preserve the prior curve
+        // so a transient frame stays out of history.
         curve_display_values[index] = value;
         return value;
     }
@@ -3446,11 +3422,11 @@ void hook() {
 //!COMPUTE 16 8
 //!DESC tone mapping (astra, chroma boundary)
 
-// Search once per Jhk/hue grid point, not once per output pixel. The final
-// column repeats hue zero so interpolation across the hue seam is explicit.
-// Store C/Jhk, which also behaves well near black. Regenerate after LUTS so
-// H-K settings, output range and the inverse texture's precision all agree.
-// Layout and shaper definitions match the LUT generation and application passes.
+// CHROMA_BOUNDARY stores C/Jhk for each hue and reverse-LUT lightness row.
+// Columns 0..360 cover the hue circle in degrees, with 360 repeating 0.
+// Search after LUT generation using the same Jhk range, a/b shapers and
+// RGB interpolation as the application pass. Test finite, nonnegative RGB
+// along each hue ray within the representable chroma coordinates.
 const int FORWARD_LUT_SIZE = 65;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
 const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
@@ -3516,8 +3492,8 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     float lower = 0.0;
     float upper = ratio_max;
     bool found_boundary = false;
-    // Find the first sampled exit from the neutral-connected region instead
-    // of assuming that a potentially nonconvex slice has only one crossing.
+    // Bracket the first invalid probe along this hue ray, then bisect.
+    // An invalid interval between probes can be missed.
     for (int step_index = 1; step_index <= 8; step_index++) {
         float probe = ratio_max * (float(step_index) / 8.0);
         if (!boundary_ratio_is_valid(direction * probe, lightness_index)) {
@@ -3606,10 +3582,9 @@ void hook() {
 //!WHEN preview_metering
 //!DESC metering (vectorscope, ab projection)
 
-// Sample Astra's original linear-RGB input sparsely, convert it with the
-// generated RGB-to-Jab LUT, and scatter its a/b projection into a compact
-// density map. The fixed range covers the Rec. 2020 gamut up to PQ peak while
-// retaining useful resolution around ordinary display colours.
+// Sample the linear RGB input before exposure, convert with the forward
+// LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
+// a/b range fall in the edge bins.
 const int VECTORSCOPE_LUT_SIZE = 65;
 const int VECTORSCOPE_LUT_LAST = VECTORSCOPE_LUT_SIZE - 1;
 const int VECTORSCOPE_RGB_TO_LAB_ROW = 0;
@@ -3654,14 +3629,10 @@ vec3 sanitize_vectorscope_rgb(
     out vec3 positive_rgb
 ) {
     float safe_reference_white = sanitize_bounded(reference_white, 0.0, pw);
-    // Reject NaN and negatives first. Out-of-range input (effective
-    // luminance above the PQ mastering range, only reachable with non-PQ
-    // transfer formats) is clamped proportionally so the vectorscope hue
-    // is preserved; a per-channel clamp collapses the largest component
-    // and shifts the trace hue.
-    //
-    // With a degenerate reference_white the positive form still reflects
-    // the content peak.
+    // Match the tone mapping input sanitizer. Clamp each relative channel
+    // to [0, pw] first, then scale the resulting RGB uniformly if any
+    // channel would exceed the PQ peak after conversion to absolute light.
+    // Keep the relative RGB for colouring the trace.
     positive_rgb = sanitize_bounded(rgb, 0.0, pw);
     float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
     float limit = pw / max(safe_reference_white, 1e-6);
@@ -3803,9 +3774,7 @@ void hook() {
 //!BIND CURVE_TEMPORAL
 //!DESC tone mapping (astra)
 
-// LUT atlas layout: a flattened 65^3 RGB-to-Jab LUT, a 129x65x65
-// Jab-to-RGB LUT with its output-cube Jhk range stored in rows, and one
-// 1024-point neutral-J curve row.
+// These dimensions and offsets match the LUTS atlas generation pass.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -3822,8 +3791,8 @@ const int LAB_TO_RGB_LUT = 1;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
-// LAB chroma-coordinate shaper: the scale concentrates precision near neutral,
-// while the limits define the representable ranges of the a/L and b/L ratios.
+// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// neutral. The limits bound the two representable ratios independently.
 const float AB_RATIO_SCALE = 0.25;
 const float A_RATIO_LIMIT = 2.5;
 const float B_RATIO_LIMIT = 3.0;
@@ -3860,11 +3829,9 @@ vec3 sanitize_absolute_rgb(vec3 rgb) {
         pw
     );
     vec3 positive_rgb = sanitize_bounded(rgb, 0.0, pw);
-    // Reject NaN and negatives first, then clamp out-of-range input
-    // (effective luminance above the PQ mastering range, only reachable
-    // with non-PQ transfer formats) proportionally: a per-channel clamp
-    // collapses the largest component and shifts the hue, disagreeing with
-    // the vectorscope's hue-preserving form of the same policy.
+    // Scale the sanitized RGB uniformly if its maximum channel in
+    // absolute light would exceed the PQ peak. This preserves the channel
+    // ratios after the per-channel sanitization.
     float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
     float limit = pw / max(safe_reference_white, 1e-6);
     if (peak > limit) {
@@ -4024,10 +3991,9 @@ float sample_tone_curve_slope(float x) {
     int upper_index = lower_index + 1;
     float weight = position - float(lower_index);
 
-    // Use the full-precision curve actually displayed this frame. On a
-    // protected frame the LUT is generated from the target while the
-    // recoverable history stays at the previous shot, so differencing the
-    // history would weight chroma for a curve that is not displayed.
+    // Estimate the slope from the full-precision samples used to populate
+    // this frame's LUT. On protected frames these samples are the target, and
+    // the history still describes the prior curve.
     float lower_value = curve_display_values[lower_index];
     float upper_value = curve_display_values[upper_index];
     float previous_value = lower_index > 0
@@ -4039,7 +4005,7 @@ float sample_tone_curve_slope(float x) {
 
     // Derivative of a cubic B-spline reconstruction: blend three secant
     // slopes with nonnegative quadratic weights. The slope estimate is
-    // C1 across LUT cells, without changing the linear lightness lookup.
+    // C1 across LUT cells before the final nonnegative clamp.
     // Linear endpoint extrapolation preserves a constant curve slope.
     float left_weight = 0.5 * (1.0 - weight) * (1.0 - weight);
     float right_weight = 0.5 * weight * weight;
@@ -4065,7 +4031,8 @@ float chroma_correction_attenuation(float x, float rate, float threshold) {
         0.0,
         1.0
     );
-    // Flat endpoint slopes smooth both the cutoff and the l1 == l2 crossing.
+    // For threshold < 1, flat endpoint slopes smooth the cutoff and the
+    // equal-lightness crossing.
     // Rate accelerates fading; rate == 0 retains the smoothstep baseline.
     float smooth_ratio = norm * norm * (3.0 - 2.0 * norm);
     return pow(smooth_ratio, 1.0 + rate);
@@ -4094,8 +4061,8 @@ bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
         return false;
     }
 
-    // Reuse the final conversion, including H-K and LUT interpolation.
-    // Display peak limiting remains the responsibility of the next stage.
+    // Apply the same finite, nonnegative RGB test as the boundary pass.
+    // A channel above reference white can still pass this test.
     return !any(isnan(rgb)) && !any(isinf(rgb)) &&
            all(greaterThanEqual(rgb, vec3(0.0)));
 }
@@ -4120,8 +4087,8 @@ vec2 chroma_correction_gamut(vec2 ab, float lightness) {
         return ab;
     }
 
-    // Preserve the same 80% rational soft knee, now using the precomputed
-    // C/Jhk boundary rather than searching the inverse LUT for every pixel.
+    // Start the rational soft knee at 80% of the interpolated chroma limit.
+    // The mapped chroma approaches that limit as the input increases.
     const float knee = 0.8;
     float chroma = length(ab);
     float limit = sample_chroma_boundary(ab, lightness);
@@ -4140,9 +4107,9 @@ vec3 ensure_valid_rgb(vec3 lab, vec3 rgb) {
         return rgb;
     }
 
-    // Only interpolation errors or nonconvex slices reach this fallback.
-    // Keep the RGB of each proven-valid sample; do not repeat the conversion
-    // after searching. The normal path has no inverse-LUT probes or loops.
+    // If the mapped RGB or chroma coordinates fail validation, test
+    // smaller chroma at the same lightness and hue. Keep each passing RGB
+    // so returning the last accepted candidate needs no extra LUT lookup.
     vec3 neutral = LAB_to_RGB(vec3(lab.x, 0.0, 0.0));
     vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), lab.x, neutral)
         ? neutral : vec3(0.0);
@@ -4162,19 +4129,11 @@ vec3 ensure_valid_rgb(vec3 lab, vec3 rgb) {
     return valid_rgb;
 }
 
-// Based on the chroma correction method for ICtCp in BT.2390/BT.2408
+// Adapt the BT.2390/BT.2408 ICtCp chroma ratio to Astra's lightness axis.
+// Use the smaller-to-larger lightness ratio for both brightening and
+// darkening, smooth its attenuation, and apply the local contrast gain
+// before compressing chroma against the gamut boundary.
 // [BT.2408: Guidance for operational practices in HDR television production](https://www.itu.int/pub/R-REP-BT.2408)
-//
-// a power factor is added to increase correction rate.
-//
-// this is a correction in generic vividness and depth.
-// V = sqrt(J^2 + C^2)
-// D = sqrt((J_{max} - J)^2 + C^2)
-//
-// More specific definitions of V and D for Jzazbz,
-// see the following links:
-// [A Colour Appearance Model based on Jzazbz](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
-// [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
 vec2 chroma_correction(vec2 ab, float l1, float l2) {
     float ratio_min = min(l1, l2) / max(max(l1, l2), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
@@ -4253,12 +4212,9 @@ float pq_eotf(float x) {
     return pow(max(t - c1, 0.0) / (c2 - c3 * t), 1.0 / m1) * pw;
 }
 
-// These inverse transfer primitives assume finite, non-negative input: a
-// negative or NaN argument reaches pow() and produces NaN. They deliberately
-// impose no upper bound; values above pw encode above 1.0, and callers that
-// require normalized PQ must clamp the result. Every call site in this pass
-// feeds clamped or eotf-derived non-negative values. A new call site must
-// preserve that lower-bound contract.
+// The encoders take finite, nonnegative absolute light in cd/m^2 and can
+// return codes above 1.0 for values above pw. Clamp the result at call
+// sites that require normalized PQ.
 float pq_eotf_inv(float x) {
     float t = pow(x / pw, m1);
     return pow((c1 + c2 * t) / (1.0 + c3 * t), m2);
@@ -4282,9 +4238,10 @@ float J_to_I(float J) {
     return (J + d0) / (1.0 + d - d * (J + d0));
 }
 
-// The 1D LUT is stored in Astra's J domain. For a neutral stimulus the H-K
-// compensation is zero, so J ↔ I_z ↔ absolute luminance gives its PQ-domain
-// transfer curve for direct comparison with the metering histogram.
+// The histogram's yellow curve projects the 1D LUT onto the scalar neutral
+// axis using PQ, absolute luminance, I_z and J. The full RGB LUT path can
+// give slightly different results for gray pixels because their a/b
+// components can be nonzero.
 float sample_preview_curve_j(float coordinate) {
     float position = clamp(coordinate, 0.0, 1.0) *
                      float(PREVIEW_CURVE_SIZE - 1);
@@ -4354,8 +4311,6 @@ float sanitize_bounded(float value, float lower_bound, float upper_bound) {
 }
 
 uvec2 histogram_interval_bounds(vec2 interval, uint bin_count) {
-    // Reject NaN before the float-to-uint conversion per the file-wide
-    // sanitizer contract: a NaN here is undefined in the uint domain.
     interval = vec2(
         sanitize_bounded(interval.x, 0.0, float(bin_count)),
         sanitize_bounded(interval.y, 0.0, float(bin_count))
@@ -4507,7 +4462,6 @@ uint decimal_divisor(uint position_from_right) {
     return 1u;
 }
 
-// Resolve one numeric character.
 int number_character(float value, int index) {
     bool negative = value < 0.0;
     uint fixed_value = number_fixed_value(value);
@@ -4542,12 +4496,10 @@ struct MetricsRow {
     int metering;
 };
 
-// Minimum enable_metering level required to display a row.
 const int METERING_NONE = 0;
 const int METERING_MINMAX = 1;
 const int METERING_FULL = 2;
 
-// Value-source tags resolved by metrics_row_value().
 const int VAL_INPUT_MAX = 0;
 const int VAL_INPUT_MIN = 1;
 const int VAL_INPUT_AVG = 2;
@@ -4557,7 +4509,6 @@ const int VAL_MATRIX_MIX = 5;
 const int VAL_EXPOSURE_EV = 6;
 const int VAL_EXPOSED_MAX = 7;
 
-// Table order is panel order.
 const MetricsRow METRICS_ROWS[] = MetricsRow[](
     MetricsRow(ivec3(CH_M, CH_A, CH_X), VAL_INPUT_MAX, METERING_NONE),
     MetricsRow(ivec3(CH_M, CH_I, CH_N), VAL_INPUT_MIN, METERING_NONE),
@@ -4571,7 +4522,7 @@ const MetricsRow METRICS_ROWS[] = MetricsRow[](
 
 const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
 
-// Resolve a value in display units: nits, EV, or matrix blend fraction.
+// Values display in cd/m^2, EV, or a matrix blend fraction from 0 to 1.
 float metrics_row_value(int value) {
     if (value == VAL_INPUT_MAX) return pq_eotf(input_max_i);
     if (value == VAL_INPUT_MIN) return pq_eotf(input_min_i);
@@ -4588,7 +4539,6 @@ bool metrics_row_visible(int slot, int metering) {
     return metering >= METRICS_ROWS[slot].metering;
 }
 
-// Count visible entries in table order.
 int metrics_row_count(int metering) {
     int count = 0;
     for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
@@ -4599,7 +4549,6 @@ int metrics_row_count(int metering) {
     return count;
 }
 
-// Map a valid visible-row position to its table slot.
 int metrics_row_slot(int position, int metering) {
     int visible = 0;
     for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
@@ -4678,7 +4627,7 @@ void hook() {
 //!WHEN preview_metering
 //!DESC metering (preview)
 
-// One just-noticeable difference step on the PQ scale.
+// Nominal PQ code-distance unit used by metering thresholds.
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
@@ -4698,8 +4647,9 @@ const float SCALE = 4.0;
 const float LINE_H = CHAR_H + 2.0;
 const float GAP = 6.0 * SCALE;
 
-// Cyan bars show the current frame in 64 bins. The yellow curve is the
-// J-domain LUT transformed onto the same PQ horizontal and vertical axes.
+// Cyan bars show the exposed frame distribution with logarithmic height.
+// The yellow curve plots the neutral LUT in PQ, with exposed input on
+// the horizontal axis and output on the vertical axis.
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 const float PREVIEW_HISTOGRAM_BIN_WIDTH = 4.0;
 const float PREVIEW_HISTOGRAM_EXTENT = 256.0;
@@ -4742,11 +4692,8 @@ vec4 draw_highlights(float value) {
     return vec4(matches, opacity);
 }
 
-// Overlay the actual matrix inputs and weights on their source regions. Blue
-// zones pull the matrix estimate below the histogram average, orange zones
-// pull it above. Active zones tint a small centered rectangle outline, so
-// the video stays visible and neighboring frames never merge.
-// Draw zones excluded by the border heuristic.
+// Stripe zones that contribute zero weight. The caller draws weighted
+// zones as outlines, blue below the histogram mean and orange above it.
 vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
     if (min(edge_distance.x, edge_distance.y) < 1.0) {
         return vec4(vec3(0.82), 0.55);
@@ -4760,7 +4707,6 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
     return vec4(mix(vec3(0.04), vec3(1.0), stripe), 0.80);
 }
 
-// Striped cells are excluded by the border heuristic.
 vec4 draw_matrix_metering(vec2 position) {
     if (metered_zones_valid == 0u) {
         return vec4(0.0);
@@ -5040,9 +4986,8 @@ vec4 draw_vectorscope(vec2 px) {
     uint index = bin.y * PREVIEW_VECTORSCOPE_SIZE + bin.x;
     uint base = index * PREVIEW_VECTORSCOPE_CHANNEL_COUNT;
     float count = float(preview_vectorscope_bins[base + 0u]);
-    // The density reference is the same fixed 128-bin scale: the (grid / 128)^2
-    // normalization keeps the rendered density at that appearance, so retuning
-    // the grid changes resolution only, never trace brightness.
+    // Scale counts by the squared grid-size ratio to compensate for bin
+    // area relative to the 128x128 reference.
     float resolution_scale = float(PREVIEW_VECTORSCOPE_SIZE) /
                              PREVIEW_VECTORSCOPE_DENSITY_REFERENCE_SIZE;
     float normalized_count = count * resolution_scale * resolution_scale;
