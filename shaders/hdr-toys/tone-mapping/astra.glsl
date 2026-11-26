@@ -210,6 +210,7 @@
 //!VAR uint dsm_bank
 //!VAR uint dsm_count
 //!VAR uint dsm_valid
+//!VAR uint dsm_for_output
 //!VAR uint dsm_last_pts
 //!VAR float dsm_accepted_age
 //!STORAGE
@@ -1707,6 +1708,14 @@ void dsm_clear_response() {
     scene_observation_pts = floatBitsToUint(PTS);
 }
 
+bool measured_metering_enabled() {
+    bool has_pq_peak = max_pq_y > 0.0;
+    bool has_scene_peak = scene_max_r > 0.0 || scene_max_g > 0.0 ||
+                          scene_max_b > 0.0;
+    return enable_metering > 0 &&
+           (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
+}
+
 void dsm_prepare() {
     dsm_operation = 0u;
     dsm_bad_history = 0u;
@@ -1715,6 +1724,13 @@ void dsm_prepare() {
         dsm_clear_response();
         return;
     }
+    // A diagnostic-only observation must not seed the next measured frame.
+    // Check the role before reusing a previous decision at the same PTS.
+    uint role = measured_metering_enabled() ? 1u : 0u;
+    if (dsm_for_output != role) {
+        dsm_valid = 0u;
+    }
+    dsm_for_output = role;
     if (dsm_valid > 0u &&
         abs(PTS - uintBitsToFloat(dsm_last_pts)) <= DSM_PTS_EPSILON) {
         return;
@@ -1730,7 +1746,9 @@ void dsm_prepare() {
     }
     uint p50 = metered_scene_median_bin;
     uint p80 = metered_scene_diffuse_white_bin;
-    bool matrix_valid = metered_zones_valid > 0u &&
+    // Normal output only uses matrix zones requested by the exposure policy.
+    bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
+                        metered_zones_valid > 0u &&
                         metered_matrix_blend > 0.0 &&
                         dsm_finite(metered_matrix_average) &&
                         metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
