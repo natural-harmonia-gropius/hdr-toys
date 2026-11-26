@@ -276,6 +276,7 @@
 //!STORAGE
 
 //!BUFFER PREVIEW_HISTOGRAM
+//!VAR uint preview_histogram_counts[64]
 //!VAR float preview_histogram_current[64]
 //!VAR float preview_histogram_curve[256]
 //!STORAGE
@@ -3561,13 +3562,14 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND PREVIEW_VECTORSCOPE
+//!BIND PREVIEW_HISTOGRAM
 //!SAVE EMPTY
 //!COMPONENTS 1
 //!WIDTH 96
 //!HEIGHT 96
 //!COMPUTE 16 16 16 16
 //!WHEN preview_metering
-//!DESC metering (vectorscope, init)
+//!DESC metering (preview, clear histogram and vectorscope)
 
 const uint VECTORSCOPE_SIZE = 96u;
 const uint VECTORSCOPE_CHANNEL_COUNT = 4u;
@@ -3579,6 +3581,9 @@ void hook() {
     }
 
     uint index = position.y * VECTORSCOPE_SIZE + position.x;
+    if (index < uint(preview_histogram_counts.length())) {
+        preview_histogram_counts[index] = 0u;
+    }
     uint base = index * VECTORSCOPE_CHANNEL_COUNT;
     // Interleave count and RGB sums so clearing, scattering, and reading one
     // bin touch adjacent addresses instead of four distant cache lines.
@@ -3591,14 +3596,17 @@ void hook() {
 //!HOOK OUTPUT
 //!BIND HOOKED
 //!BIND LUTS
+//!BIND METERING
+//!BIND METADATA
 //!BIND PREVIEW_VECTORSCOPE
+//!BIND PREVIEW_HISTOGRAM
 //!SAVE EMPTY
 //!COMPONENTS 1
 //!WIDTH 256
 //!HEIGHT 144
 //!COMPUTE 16 16 16 16
 //!WHEN preview_metering
-//!DESC metering (vectorscope, ab projection)
+//!DESC metering (preview, exposed histogram and ab projection)
 
 // Sample the linear RGB input before exposure, convert with the forward
 // LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
@@ -3758,7 +3766,56 @@ uint vectorscope_bin(vec2 ab) {
     return bin.y * VECTORSCOPE_SIZE + bin.x;
 }
 
+const uint PREVIEW_HISTOGRAM_SIZE = 64u;
+shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
+
+float exposed_metering_pq(float code, float exposure_to_m1) {
+    if (exposure_scale == 1.0) {
+        return code;
+    }
+
+    // Apply the gain to (luminance / 10000)^m1, the common intermediate
+    // of PQ decoding and encoding. Saturate at the PQ peak.
+    float t = pow(code, 1.0 / m2);
+    float light_to_m1 = max(t - c1, 0.0) / (c2 - c3 * t);
+    float exposed = min(light_to_m1 * exposure_to_m1, 1.0);
+    return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), m2);
+}
+
+void accumulate_preview_histogram() {
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < PREVIEW_HISTOGRAM_SIZE) {
+        local_histogram[tid] = 0u;
+    }
+    barrier();
+
+    // Each lane visits a disjoint 2x2 block of the 512x288 metering map.
+    ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 2;
+    float exposure_to_m1 = pow(exposure_scale, m1);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            ivec2 position = origin + ivec2(x, y);
+            float code = METERING_mul * texelFetch(METERING_raw, position, 0).x;
+            float exposed = exposed_metering_pq(
+                sanitize_bounded(code, 0.0, 1.0), exposure_to_m1
+            );
+            uint bin = min(uint(exposed * float(PREVIEW_HISTOGRAM_SIZE)),
+                           PREVIEW_HISTOGRAM_SIZE - 1u);
+            atomicAdd(local_histogram[bin], 1u);
+        }
+    }
+    barrier();
+
+    if (tid < PREVIEW_HISTOGRAM_SIZE) {
+        uint count = local_histogram[tid];
+        if (count > 0u) {
+            atomicAdd(preview_histogram_counts[tid], count);
+        }
+    }
+}
+
 void hook() {
+    accumulate_preview_histogram();
     vec3 rgb = HOOKED_tex(HOOKED_pos).rgb;
     vec3 positive_rgb;
     vec3 absolute_rgb = sanitize_vectorscope_rgb(
@@ -4197,14 +4254,13 @@ vec4 hook() {
 //!DESC metering (preview, histogram and metrics preparation)
 
 // Histogram heights are constant across each four-pixel bin, while the tone
-// curve varies once per plot column. Compute both here instead of repeating
-// histogram integration and colour-space conversion along all 256 rows.
+// curve varies once per plot column. Convert counts to logarithmic heights
+// and sample the curve once before drawing the panel.
 // Prepare metric glyphs and row widths in the same dispatch; synchronize the
 // width writes before reducing the panel width. The preview drawing pass
 // reads these prepared buffers instead of formatting values per pixel.
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
-const uint PREVIEW_HISTOGRAM_RAW_SIZE = 1024u;
 const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = 256u;
 const uint PREVIEW_HISTOGRAM_SAMPLE_COUNT = 512u * 288u;
 const float PREVIEW_HISTOGRAM_PLOT_WIDTH = 254.0;
@@ -4287,86 +4343,10 @@ float preview_curve_pq(float pq_coordinate) {
     return clamp(pq_eotf_inv(absolute_output), 0.0, 1.0);
 }
 
-float preview_unexposed_pq(float exposed_pq, float inverse_exposure) {
-    float absolute_exposed = pq_eotf(clamp(exposed_pq, 0.0, 1.0));
-    if (absolute_exposed <= 0.0) {
-        return 0.0;
-    }
-
-    float absolute_unexposed = absolute_exposed * inverse_exposure;
-    return clamp(pq_eotf_inv(min(absolute_unexposed, pw)), 0.0, 1.0);
-}
-
-// Convert one displayed, post-exposure histogram bin back to its source-PQ
-// interval. Values clipped above PQ 1 after positive exposure belong to the
-// final displayed bin, so that bin deliberately extends to source PQ 1.
-vec2 preview_histogram_source_interval(uint displayed_index) {
-    float inverse_size = 1.0 / float(PREVIEW_HISTOGRAM_SIZE);
-    float inverse_exposure = 1.0 / exposure_scale;
-    float exposed_lower = float(displayed_index) * inverse_size;
-    float exposed_upper = float(displayed_index + 1u) * inverse_size;
-    float source_lower = preview_unexposed_pq(
-        exposed_lower,
-        inverse_exposure
-    );
-    float source_upper = displayed_index + 1u == PREVIEW_HISTOGRAM_SIZE
-        ? 1.0
-        : preview_unexposed_pq(exposed_upper, inverse_exposure);
-    return vec2(source_lower, max(source_upper, source_lower));
-}
-
-float histogram_bin_overlap(vec2 interval, uint index) {
-    float bin_start = float(index);
-    return max(
-        min(interval.y, bin_start + 1.0) - max(interval.x, bin_start),
-        0.0
-    );
-}
-
-// Ordered-comparison sanitizer; see the metering intensity pass.
-float sanitize_bounded(float value, float lower_bound, float upper_bound) {
-    return value > lower_bound ? min(value, upper_bound) : lower_bound;
-}
-
-uvec2 histogram_interval_bounds(vec2 interval, uint bin_count) {
-    interval = vec2(
-        sanitize_bounded(interval.x, 0.0, float(bin_count)),
-        sanitize_bounded(interval.y, 0.0, float(bin_count))
-    );
-    return uvec2(
-        min(uint(floor(interval.x)), bin_count - 1u),
-        min(uint(ceil(interval.y)), bin_count)
-    );
-}
-
-float preview_histogram_count(vec2 source_interval) {
-    vec2 interval = source_interval * float(PREVIEW_HISTOGRAM_RAW_SIZE);
-    uvec2 bounds = histogram_interval_bounds(
-        interval,
-        PREVIEW_HISTOGRAM_RAW_SIZE
-    );
-    float count = 0.0;
-
-    for (uint i = bounds.x; i < bounds.y; i++) {
-        float overlap = histogram_bin_overlap(interval, i);
-        count += float(metered_histogram[i]) * overlap;
-    }
-
-    return count;
-}
-
-float preview_histogram_height(float count, float total) {
-    return log2(1.0 + count) / max(log2(1.0 + total), 1e-6);
-}
-
 void prepare_preview_histogram_bin(uint index) {
-    float total = float(PREVIEW_HISTOGRAM_SAMPLE_COUNT);
-    vec2 source_interval = preview_histogram_source_interval(index);
-    float current_count = preview_histogram_count(source_interval);
-    preview_histogram_current[index] = preview_histogram_height(
-        current_count,
-        total
-    );
+    float count = float(preview_histogram_counts[index]);
+    preview_histogram_current[index] = log2(1.0 + count) /
+        log2(1.0 + float(PREVIEW_HISTOGRAM_SAMPLE_COUNT));
 }
 
 void prepare_preview_curve_column(uint index) {
