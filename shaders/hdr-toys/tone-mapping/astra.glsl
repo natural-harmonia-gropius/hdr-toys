@@ -2964,9 +2964,11 @@ vec3 LMS_to_XYZ(vec3 LMS) {
     return LMS * M;
 }
 
+// Safdar et al., Optics Express (2017), Eq. (11): Iz = (L' + M') / 2.
+// https://doi.org/10.1364/OE.25.015131
 vec3 LMS_to_Iab(vec3 LMS) {
     const mat3 M = mat3(
-        0.0,       0.5,       0.5,
+        0.5,       0.5,       0.0,
         3.524000, -4.066708,  0.542708,
         0.199076,  1.096799, -1.295875
     );
