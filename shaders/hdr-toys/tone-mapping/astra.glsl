@@ -259,6 +259,8 @@
 //!BUFFER CURVE_TEMPORAL
 //!VAR float curve_temporal_values[1024]
 //!VAR float curve_display_values[1024]
+//!VAR vec4 curve_previous_shape_controls
+//!VAR vec4 curve_previous_output_controls
 //!VAR float curve_temporal_alpha
 //!VAR uint curve_temporal_reset
 //!VAR uint curve_temporal_bypass
@@ -2637,7 +2639,20 @@ void record_curve_temporal_pts() {
     curve_temporal_valid = 1u;
 }
 
+// A user edit can change the target curve during a redraw at the same PTS.
+void invalidate_curve_on_control_change() {
+    vec4 shape = vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot);
+    vec4 output_controls = vec4(contrast_bias, reference_white, contrast_ratio, exposure_value_offset);
+    if (any(notEqual(shape, curve_previous_shape_controls)) ||
+        any(notEqual(output_controls, curve_previous_output_controls))) {
+        curve_previous_shape_controls = shape;
+        curve_previous_output_controls = output_controls;
+        curve_temporal_valid = 0u;
+    }
+}
+
 void prepare_curve_temporal(bool exposure_protected, OutputSceneResponse scene) {
+    invalidate_curve_on_control_change();
     curve_temporal_reset = 1u;
     curve_temporal_bypass = 0u;
 
