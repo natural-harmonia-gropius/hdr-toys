@@ -227,8 +227,8 @@
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
 //!VAR float dsm_age[64]
-//!VAR float dsm_precision[256]
-//!VAR float dsm_information[256]
+//!VAR vec4 dsm_precision[64]
+//!VAR vec4 dsm_information[64]
 //!VAR uint dsm_bank
 //!VAR uint dsm_count
 //!VAR uint dsm_valid
@@ -1770,16 +1770,12 @@ void dsm_candidate(uint index) {
         return;
     }
     uint slot = dsm_read_bank * DSM_CAPACITY + index;
-    vec4 prec;
-    vec4 information;
+    vec4 prec = dsm_precision[slot];
+    vec4 information = dsm_information[slot];
     bool valid = dsm_finite(dsm_weights[slot]) &&
-                 dsm_finite(dsm_age[slot]) && dsm_age[slot] >= 0.0;
-    for (uint d = 0u; d < 4u; d++) {
-        prec[d] = dsm_precision[slot * 4u + d];
-        information[d] = dsm_information[slot * 4u + d];
-        valid = valid && dsm_finite(prec[d]) && prec[d] > 0.0 &&
-                dsm_finite(information[d]);
-    }
+                 dsm_finite(dsm_age[slot]) && dsm_age[slot] >= 0.0 &&
+                 all(greaterThan(prec, vec4(0.0))) && !any(isinf(prec)) &&
+                 !any(isnan(information)) && !any(isinf(information));
     if (!valid) {
         atomicOr(dsm_bad_history, 1u);
         return;
@@ -1880,14 +1876,10 @@ void dsm_write(uint index) {
     dsm_weights[target] = dsm_operation == 1u ? 0.0 :
                           dsm_logits[selected] - dsm_log_kept;
     dsm_age[target] = prior ? 0.0 : dsm_ages[selected];
-    for (uint d = 0u; d < 4u; d++) {
-        float prec = prior ? dsm_new_prior_precision[d]
-                           : dsm_precision[source * 4u + d];
-        float information = prior ? dsm_new_prior_information[d]
-                                  : dsm_information[source * 4u + d];
-        dsm_precision[target * 4u + d] = prec + dsm_precision_step[d];
-        dsm_information[target * 4u + d] = information + dsm_information_step[d];
-    }
+    vec4 prec = prior ? dsm_new_prior_precision : dsm_precision[source];
+    vec4 information = prior ? dsm_new_prior_information : dsm_information[source];
+    dsm_precision[target] = prec + dsm_precision_step;
+    dsm_information[target] = information + dsm_information_step;
 }
 
 void hook() {
