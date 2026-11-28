@@ -253,6 +253,7 @@
 //!VAR uint exposure_protection_valid
 //!VAR uint exposure_protection_run
 //!VAR float exposure_previous_target
+//!VAR float exposure_previous_manual_ev
 //!STORAGE
 
 //!BUFFER CURVE_TEMPORAL
@@ -2741,6 +2742,12 @@ void publish_output_lightness_range() {
 }
 
 void update_metering_metadata() {
+    // A manual override can change or end while paused at the same PTS.
+    if (exposure_value != exposure_previous_manual_ev) {
+        exposure_previous_manual_ev = exposure_value;
+        exposure_temporal_valid = 0u;
+        curve_temporal_valid = 0u;
+    }
     bool temporal = temporal_stable_duration > 0.0;
     // Preview can request measurements independently of the output source.
     bool measured = measured_metering_enabled();
