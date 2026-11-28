@@ -2671,7 +2671,7 @@ void prepare_curve_temporal(bool exposure_protected, OutputSceneResponse scene) 
     }
 
     record_curve_temporal_pts();
-    if (delta_time < 0.0 || delta_time > temporal_stable_duration ||
+    if (!(delta_time >= 0.0 && delta_time <= temporal_stable_duration) ||
         scene.hard_cut) {
         return;
     }
