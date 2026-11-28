@@ -821,10 +821,6 @@ void publish_matrix_zone(uint tid, uint zone_index) {
         sample_count = matrix_zone_bin_count(packed_value);
         zone_prefix[0][tid] = sample_count;
     }
-    if (tid == 0u) {
-        zone_low_bin = 0u;
-        zone_high_bin = MATRIX_ZONE_HISTOGRAM_SIZE - 1u;
-    }
     barrier();
 
     // Separate read/write banks need only one workgroup barrier per step.
