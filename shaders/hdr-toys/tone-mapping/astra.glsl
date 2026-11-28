@@ -3481,12 +3481,11 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
 
 void hook() {
     ivec2 position = ivec2(gl_GlobalInvocationID.xy);
-    if (position.x > BOUNDARY_HUE_INTERVALS ||
+    if (position.x >= BOUNDARY_HUE_INTERVALS ||
         position.y > BOUNDARY_LIGHTNESS_INTERVALS) {
         return;
     }
-    int hue_index = position.x % BOUNDARY_HUE_INTERVALS;
-    float hue = 6.283185307179586 * float(hue_index) /
+    float hue = 6.283185307179586 * float(position.x) /
                 float(BOUNDARY_HUE_INTERVALS);
     vec2 direction = vec2(cos(hue), sin(hue));
 
@@ -3501,7 +3500,11 @@ void hook() {
     // Leave room for rounding when the scalar boundary texture is half-float.
     // Interpolation can still overestimate a curved boundary; the final pass
     // validates its actual RGB result and handles that case separately.
-    imageStore(out_image, position, vec4(boundary * 0.999, 0.0, 0.0, 1.0));
+    vec4 value = vec4(boundary * 0.999, 0.0, 0.0, 1.0);
+    imageStore(out_image, position, value);
+    if (position.x == 0) {
+        imageStore(out_image, ivec2(BOUNDARY_HUE_INTERVALS, position.y), value);
+    }
 }
 
 //!HOOK OUTPUT
