@@ -1646,9 +1646,6 @@ void reduce_metering_statistics() {
                 counts += uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
             }
         }
-        for (uint i = 0u; i < 4u; i++) {
-            metered_histogram[first + i] = counts[i];
-        }
         reduce_histogram_statistics(tid, first, counts);
     }
     refine_average_with_matrix(tid);
