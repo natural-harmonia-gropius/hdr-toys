@@ -251,7 +251,6 @@
 //!VAR uint exposure_temporal_valid
 //!VAR uint exposure_protection_pts
 //!VAR uint exposure_protection_valid
-//!VAR uint exposure_protection_state
 //!VAR uint exposure_protection_run
 //!VAR float exposure_previous_target
 //!STORAGE
@@ -2522,7 +2521,6 @@ void dsm_clear_response() {
 
 void invalidate_exposure_protection() {
     exposure_protection_valid = 0u;
-    exposure_protection_state = 0u;
     exposure_protection_run = 0u;
 }
 
@@ -2562,7 +2560,7 @@ ExposureDecision protect_auto_exposure(
     // A repeated PTS must consume the same decision. The pre-step state is
     // gone after the first dispatch updated the filter, so latch the result.
     if (exposure_protection_valid > 0u && exposure_protection_pts == pts_bits) {
-        bool protected_frame = exposure_protection_state > 0u;
+        bool protected_frame = exposure_protection_run > 0u;
         float display_ev = protected_frame ? clamp(target, -64.0, 64.0) : step.filtered_ev;
         return ExposureDecision(display_ev, protected_frame);
     }
@@ -2589,11 +2587,12 @@ ExposureDecision protect_auto_exposure(
                 exposure_protection_run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
                 residual >= EXPOSURE_PROTECTION_HOLD_EV;
     bool protected_frame = base || hold;
+    // Saturate so consecutive triggers keep the redraw latch set.
     exposure_protection_run = protected_frame
-        ? exposure_protection_run + 1u : 0u;
+        ? min(exposure_protection_run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u
+        : 0u;
     exposure_protection_pts = pts_bits;
     exposure_protection_valid = 1u;
-    exposure_protection_state = protected_frame ? 1u : 0u;
     exposure_previous_target = target;
     // Use the same EV as a confirmed cut, without writing the WoLF state.
     return ExposureDecision(protected_frame ? target : step.filtered_ev, protected_frame);
