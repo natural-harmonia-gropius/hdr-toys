@@ -987,17 +987,6 @@ void scan_histogram_blocks(uint tid, uint block_count) {
     }
 }
 
-uint retained_count(
-    uint cumulative_before,
-    uint cumulative,
-    uint lower_target,
-    uint upper_target
-) {
-    uint first = max(cumulative_before, lower_target);
-    uint last = min(cumulative, upper_target);
-    return last > first ? last - first : 0u;
-}
-
 uvec2 average_trim_targets(uint total) {
     uint trim = uint(
         floor(float(total) * METERING_AVERAGE_TRIM_PERCENTILE)
@@ -1013,15 +1002,13 @@ float global_histogram_average_partial(
 ) {
     float sum = 0.0;
     uint cumulative = cumulative_before;
+    uint retained_before = clamp(cumulative, targets.x, targets.y);
 
     for (uint i = 0u; i < METERING_BINS_PER_THREAD; i++) {
         uint next = cumulative + counts[i];
-        uint retained = retained_count(
-            cumulative,
-            next,
-            targets.x,
-            targets.y
-        );
+        uint retained_through = clamp(next, targets.x, targets.y);
+        uint retained = retained_through - retained_before;
+        retained_before = retained_through;
         float value = (float((first + i) << 2u) + 1.5) / METERING_CODE_SCALE;
         sum += value * float(retained);
         cumulative = next;
