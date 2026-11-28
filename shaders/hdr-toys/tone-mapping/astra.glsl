@@ -680,17 +680,19 @@ void accumulate_workgroup_metering(vec4 intensities, vec4 maxima) {
 }
 
 void merge_workgroup_histogram(uint tid, uint zone_index) {
-    // Merge each non-empty workgroup bin with one global atomic.
-    for (uint i = tid; i < 1024u; i += 256u) {
-        uint count = shistogram[i];
-        if (count > 0u) {
-            atomicAdd(metered_histogram[i], count);
+    for (uint offset = 0u; offset < 512u; offset += 256u) {
+        uint pair = tid + offset;
+        uint bin = 2u * pair;
+        uint even_count = shistogram[bin];
+        uint odd_count = shistogram[bin + 1u];
+        if (even_count > 0u) {
+            atomicAdd(metered_histogram[bin], even_count);
         }
-    }
-    // A 32x32 zone contributes at most 1024 samples to a bin.
-    for (uint i = tid; i < 512u; i += 256u) {
-        zone_bin_pairs[zone_index * 512u + i] =
-            shistogram[2u * i] | (shistogram[2u * i + 1u] << 16u);
+        if (odd_count > 0u) {
+            atomicAdd(metered_histogram[bin + 1u], odd_count);
+        }
+        // Each 32x32 zone contributes at most 1024 samples to either bin.
+        zone_bin_pairs[zone_index * 512u + pair] = even_count | (odd_count << 16u);
     }
     if (tid == 0u) {
         atomicMax(metered_max_rgb, smax_rgb);
