@@ -1488,15 +1488,15 @@ void refine_average_with_matrix(uint tid) {
     publish_matrix_average(tid);
 }
 
-uvec4 sum_zone_range(uint begin, uint end, uint first_pair) {
-    uvec4 counts = uvec4(0u);
+uvec4 sum_zone_row(uint begin, uint end, uint first_pair) {
+    // At most 16 zones of 1,024 samples fit in a row, so neither half can overflow.
+    uvec2 packed_pairs = uvec2(0u);
     for (uint zone = begin; zone < end; ++zone) {
         uint pair = zone * (METERING_HISTOGRAM_SIZE / 2u) + first_pair;
-        uint a = zone_bin_pairs[pair];
-        uint b = zone_bin_pairs[pair + 1u];
-        counts += uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
+        packed_pairs += uvec2(zone_bin_pairs[pair], zone_bin_pairs[pair + 1u]);
     }
-    return counts;
+    return uvec4(packed_pairs.x & 65535u, packed_pairs.x >> 16u,
+                 packed_pairs.y & 65535u, packed_pairs.y >> 16u);
 }
 
 uvec4 active_histogram_block(uvec4 full_counts, uint first_pair, uvec4 bounds) {
@@ -1505,19 +1505,24 @@ uvec4 active_histogram_block(uvec4 full_counts, uint first_pair, uvec4 bounds) {
     uint top = bounds.z * MATRIX_ZONE_COLUMNS;
     uint bottom = bounds.w * MATRIX_ZONE_COLUMNS;
     if (width * height > MATRIX_ZONE_COUNT / 2u) {
-        uvec4 excluded = sum_zone_range(0u, top, first_pair) +
-                         sum_zone_range(bottom, MATRIX_ZONE_COUNT, first_pair);
+        uvec4 excluded = uvec4(0u);
+        for (uint row = 0u; row < top; row += MATRIX_ZONE_COLUMNS) {
+            excluded += sum_zone_row(row, row + MATRIX_ZONE_COLUMNS, first_pair);
+        }
+        for (uint row = bottom; row < MATRIX_ZONE_COUNT; row += MATRIX_ZONE_COLUMNS) {
+            excluded += sum_zone_row(row, row + MATRIX_ZONE_COLUMNS, first_pair);
+        }
         if (width < MATRIX_ZONE_COLUMNS) {
             for (uint row = top; row < bottom; row += MATRIX_ZONE_COLUMNS) {
-                excluded += sum_zone_range(row, row + bounds.x, first_pair);
-                excluded += sum_zone_range(row + bounds.y, row + MATRIX_ZONE_COLUMNS, first_pair);
+                excluded += sum_zone_row(row, row + bounds.x, first_pair);
+                excluded += sum_zone_row(row + bounds.y, row + MATRIX_ZONE_COLUMNS, first_pair);
             }
         }
         return full_counts - excluded;
     }
     uvec4 kept = uvec4(0u);
     for (uint row = top; row < bottom; row += MATRIX_ZONE_COLUMNS) {
-        kept += sum_zone_range(row + bounds.x, row + bounds.y, first_pair);
+        kept += sum_zone_row(row + bounds.x, row + bounds.y, first_pair);
     }
     return kept;
 }
