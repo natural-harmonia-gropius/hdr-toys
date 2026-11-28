@@ -240,18 +240,11 @@
 //!STORAGE
 
 //!BUFFER SCENE_RESPONSE
-//!VAR float scene_new_probability
-//!VAR float scene_short_probability
-//!VAR float scene_confirmed_probability
 //!VAR float scene_fast_strength
-//!VAR float scene_discarded_mass
-//!VAR float scene_outlier_probability
 //!VAR float scene_change_log_bayes
-//!VAR uint scene_hard_cut
-//!VAR uint scene_bootstrap
 //!VAR uint scene_observation_pts
 //!VAR uint scene_observation_valid
-//!VAR uint scene_state_recovered
+//!VAR uint scene_hard_cut
 //!STORAGE
 
 //!BUFFER EXPOSURE_TEMPORAL
@@ -1743,17 +1736,10 @@ float dsm_log_add_exp(float a, float b) {
 }
 
 void dsm_clear_response() {
-    scene_new_probability = 0.0;
-    scene_short_probability = 0.0;
-    scene_confirmed_probability = 0.0;
     scene_fast_strength = 0.0;
-    scene_discarded_mass = 0.0;
-    scene_outlier_probability = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
-    scene_bootstrap = 0u;
     scene_observation_valid = 0u;
-    scene_state_recovered = 0u;
     scene_observation_pts = floatBitsToUint(PTS);
 }
 
@@ -1826,7 +1812,6 @@ void dsm_prepare() {
                    !dsm_finite(dsm_dt) || !dsm_finite(dsm_accepted_age) ||
                    dsm_accepted_age < 0.0);
     bool reset = dsm_valid == 0u || corrupt || dsm_dt < 0.0 || dsm_dt > DSM_MAX_GAP;
-    scene_state_recovered = corrupt ? 1u : 0u;
     dsm_operation = reset ? 1u : 2u;
     dsm_old_count = reset ? 0u : dsm_count;
     dsm_read_bank = reset ? 0u : dsm_bank;
@@ -1935,8 +1920,7 @@ void dsm_rank(uint index) {
 }
 
 void dsm_select() {
-    // Responsibility of the shared contamination component under the OLD
-    // mixture, before this observation is learned. This is not a cut probability.
+    // Compare the old mixture's predictive evidence with the new hypothesis.
     float old_largest = dsm_logits[0];
     for (uint i = 1u; i < dsm_old_count; i++) {
         old_largest = max(old_largest, dsm_logits[i]);
@@ -1947,9 +1931,6 @@ void dsm_select() {
     }
     float log_old_predictive = old_largest + log(old_total) +
                                dsm_dt / DSM_SHOT_SECONDS;
-    scene_outlier_probability = clamp(
-        exp(dsm_log_outlier - log_old_predictive), 0.0, 1.0
-    );
     // Compare predictive explanations before the time-based cut prior. This
     // evidence can drive temporary exposure protection without confirming a cut.
     scene_change_log_bayes = dsm_logits[dsm_old_count] - dsm_log_hazard -
@@ -1977,14 +1958,11 @@ void dsm_select() {
             }
         }
     }
-    scene_new_probability = clamp(exp(dsm_logits[dsm_old_count] - log_total), 0.0, 1.0);
-    scene_short_probability = clamp(short_mass, 0.0, 1.0);
-    scene_confirmed_probability = clamp(confirmed_mass, 0.0, 1.0);
-    scene_fast_strength = smoothstep(0.20, 0.80, scene_short_probability);
+    scene_fast_strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
-    scene_hard_cut = scene_confirmed_probability >= DSM_CUT_PROBABILITY ? 1u : 0u;
+    scene_hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY ? 1u : 0u;
     dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
 
     float kept = 0.0;
@@ -1992,7 +1970,6 @@ void dsm_select() {
         kept += exp(dsm_logits[dsm_selected[i]] - largest);
     }
     dsm_log_kept = largest + log(kept);
-    scene_discarded_mass = clamp(1.0 - kept / total, 0.0, 1.0);
 }
 
 void dsm_write(uint index) {
@@ -2041,12 +2018,10 @@ void hook() {
     if (tid == 0u) {
         if (dsm_bad_history > 0u) {
             dsm_operation = 1u;
-            scene_state_recovered = 1u;
         }
         if (dsm_operation == 1u) {
             dsm_next_count = 1u;
             dsm_accepted_age = 0.0;
-            scene_bootstrap = 1u;
         } else {
             dsm_select();
         }
@@ -2557,17 +2532,10 @@ struct ExposureDecision {
 };
 
 void dsm_clear_response() {
-    scene_new_probability = 0.0;
-    scene_short_probability = 0.0;
-    scene_confirmed_probability = 0.0;
     scene_fast_strength = 0.0;
-    scene_discarded_mass = 0.0;
-    scene_outlier_probability = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
-    scene_bootstrap = 0u;
     scene_observation_valid = 0u;
-    scene_state_recovered = 0u;
     scene_observation_pts = floatBitsToUint(PTS);
 }
 
