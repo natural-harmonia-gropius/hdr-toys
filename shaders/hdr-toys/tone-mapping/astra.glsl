@@ -284,7 +284,6 @@
 //!VAR float exposure_ev
 //!VAR float exposure_scale
 //!VAR float exposed_max_i
-//!VAR float exposed_min_i
 //!VAR float input_max_j
 //!VAR float input_min_j
 //!VAR float output_max_j
@@ -2848,7 +2847,6 @@ ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float s
 
 void publish_curve_input_range(ExposedPQRange endpoints) {
     exposed_max_i = endpoints.peak_rgb;
-    exposed_min_i = endpoints.black;
     // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
     // The input range includes the output black and white anchors.
     input_max_j = max(
