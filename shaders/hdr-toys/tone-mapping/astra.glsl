@@ -1829,29 +1829,8 @@ void dsm_mass_terms(uint index) {
     }
 }
 
-void dsm_select() {
-    // Compare the old mixture's predictive evidence with the new hypothesis.
-    // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
-    float old_largest = dsm_logits[dsm_selected[1]];
-    vec2 sums = vec2(0.0);
-    for (uint i = 0u; i < dsm_next_count; i++) {
-        sums += dsm_terms[i];
-    }
-    float old_total = sums.x;
-    float log_old_predictive = old_largest + log(old_total) +
-                               dsm_dt / DSM_SHOT_SECONDS;
-    // Compare predictive explanations before the time-based cut prior. This
-    // evidence can drive temporary exposure protection without confirming a cut.
-    scene_change_log_bayes = dsm_logits[dsm_old_count] - dsm_log_hazard -
-                             log_old_predictive;
-
-    // The old candidates were already reduced for predictive evidence.
-    // Rescale that sum and add the new hypothesis instead of reducing again.
-    float new_logit = dsm_logits[dsm_old_count];
-    float largest = max(old_largest, new_logit);
-    float total = old_total * exp(old_largest - largest) +
-                  exp(new_logit - largest);
-    float log_total = largest + log(total);
+void dsm_publish_scene_response(float log_bayes, float log_total) {
+    scene_change_log_bayes = log_bayes;
     float accepted_age = dsm_accepted_age + dsm_dt;
     float short_mass = 0.0;
     float confirmed_mass = 0.0;
@@ -1877,6 +1856,31 @@ void dsm_select() {
     // predictive evidence and EV step also meet its protection thresholds.
     scene_hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY ? 1u : 0u;
     dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
+}
+
+void dsm_finalize_posterior() {
+    // Compare the old mixture's predictive evidence with the new hypothesis.
+    // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
+    float old_largest = dsm_logits[dsm_selected[1]];
+    vec2 sums = vec2(0.0);
+    for (uint i = 0u; i < dsm_next_count; i++) {
+        sums += dsm_terms[i];
+    }
+    float old_total = sums.x;
+    float log_old_predictive = old_largest + log(old_total) +
+                               dsm_dt / DSM_SHOT_SECONDS;
+    // Compare predictive explanations before the time-based cut prior. This
+    // evidence can drive temporary exposure protection without confirming a cut.
+    float log_bayes = dsm_logits[dsm_old_count] - dsm_log_hazard - log_old_predictive;
+
+    // The old candidates were already reduced for predictive evidence.
+    // Rescale that sum and add the new hypothesis instead of reducing again.
+    float new_logit = dsm_logits[dsm_old_count];
+    float largest = max(old_largest, new_logit);
+    float total = old_total * exp(old_largest - largest) +
+                  exp(new_logit - largest);
+    float log_total = largest + log(total);
+    dsm_publish_scene_response(log_bayes, log_total);
 
     float kept = sums.y;
     dsm_log_kept = largest + log(kept);
@@ -1932,7 +1936,7 @@ void hook() {
             dsm_next_count = 1u;
             dsm_accepted_age = 0.0;
         } else {
-            dsm_select();
+            dsm_finalize_posterior();
         }
     }
     barrier();
