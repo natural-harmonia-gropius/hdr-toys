@@ -679,7 +679,7 @@ void accumulate_workgroup_metering(vec4 intensities, vec4 maxima) {
     );
 }
 
-void merge_workgroup_histogram(uint tid) {
+void merge_workgroup_histogram(uint tid, uint zone_index) {
     // Merge each non-empty workgroup bin with one global atomic.
     for (uint i = tid; i < 1024u; i += 256u) {
         uint count = shistogram[i];
@@ -688,9 +688,8 @@ void merge_workgroup_histogram(uint tid) {
         }
     }
     // A 32x32 zone contributes at most 1024 samples to a bin.
-    uint zone = gl_WorkGroupID.y * 16u + gl_WorkGroupID.x;
     for (uint i = tid; i < 512u; i += 256u) {
-        zone_bin_pairs[zone * 512u + i] =
+        zone_bin_pairs[zone_index * 512u + i] =
             shistogram[2u * i] | (shistogram[2u * i + 1u] << 16u);
     }
     if (tid == 0u) {
@@ -889,8 +888,8 @@ void hook() {
               matrix_zone_packed_sample(value_code));
     barrier();
 
-    merge_workgroup_histogram(tid);
     uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
+    merge_workgroup_histogram(tid, zone_index);
     publish_matrix_zone(tid, zone_index);
 }
 
