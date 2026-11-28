@@ -593,21 +593,18 @@ void hook() {
 //!SAVE EMPTY
 //!WIDTH 1024
 //!HEIGHT 1
-//!COMPUTE 256 1 256 1
+//!COMPUTE 1024 1 256 1
 //!DESC metering (initialize)
 
-void clear_metering_histogram_bin(uint index) {
-    if (index < 1024u) {
-        metered_histogram[index] = 0u;
+void hook() {
+    uint lane = gl_LocalInvocationIndex;
+    uint first = lane * 4u;
+    for (uint offset = 0u; offset < 4u; ++offset) {
+        metered_histogram[first + offset] = 0u;
     }
-    if (index == 0u) {
+    if (lane == 0u) {
         metered_max_rgb = 0u;
     }
-}
-
-void hook() {
-    uint index = gl_GlobalInvocationID.x;
-    clear_metering_histogram_bin(index);
 }
 
 //!HOOK OUTPUT
