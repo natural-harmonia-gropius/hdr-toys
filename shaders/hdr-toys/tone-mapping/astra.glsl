@@ -3433,14 +3433,13 @@ vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
     // At an exact Jhk row, the final pass's tetrahedral interpolation reduces
     // to these two triangles. Bilinear interpolation here would measure a
     // different RGB boundary, especially around highly saturated blues.
+    bool a_major = weight.x >= weight.y;
+    ivec2 middle = a_major ? ivec2(upper.x, lower.y) : ivec2(lower.x, upper.y);
     vec3 v0 = boundary_fetch_rgb(ivec3(lightness_index, lower));
+    vec3 v1 = boundary_fetch_rgb(ivec3(lightness_index, middle));
     vec3 v2 = boundary_fetch_rgb(ivec3(lightness_index, upper));
-    if (weight.x >= weight.y) {
-        vec3 v1 = boundary_fetch_rgb(ivec3(lightness_index, upper.x, lower.y));
-        return LUTS_mul * (v0 + weight.x * (v1 - v0) + weight.y * (v2 - v1));
-    }
-    vec3 v1 = boundary_fetch_rgb(ivec3(lightness_index, lower.x, upper.y));
-    return LUTS_mul * (v0 + weight.y * (v1 - v0) + weight.x * (v2 - v1));
+    return LUTS_mul * (v0 + max(weight.x, weight.y) * (v1 - v0) +
+                       min(weight.x, weight.y) * (v2 - v1));
 }
 
 bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
