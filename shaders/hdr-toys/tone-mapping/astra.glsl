@@ -1849,10 +1849,14 @@ void dsm_select() {
     float accepted_age = dsm_accepted_age + dsm_dt;
     float short_mass = 0.0;
     float confirmed_mass = 0.0;
+    // At low frame rates, allow the next observation to confirm a cut.
+    float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
-        float mass = exp(dsm_logits[i] - log_total);
-        if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
-            short_mass += mass;
+        if (dsm_ages[i] <= confirmation_window + DSM_PTS_EPSILON) {
+            float mass = exp(dsm_logits[i] - log_total);
+            if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
+                short_mass += mass;
+            }
             // Require a second observation and exclude every hypothesis
             // already present when the last event (or bootstrap) was accepted.
             if (dsm_ages[i] > DSM_PTS_EPSILON &&
