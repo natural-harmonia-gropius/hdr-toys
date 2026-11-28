@@ -1617,6 +1617,7 @@ shared uint dsm_bad_history;
 shared float dsm_dt;
 shared float dsm_log_hazard;
 shared float dsm_log_kept;
+shared vec2 dsm_terms[DSM_CAPACITY];
 shared float dsm_log_outlier;
 shared vec4 dsm_new_prior_precision;
 shared vec4 dsm_new_prior_information;
@@ -1810,14 +1811,27 @@ void dsm_rank(uint index) {
     }
 }
 
+void dsm_mass_terms(uint index) {
+    float old_largest = dsm_logits[dsm_selected[1]];
+    float largest = max(old_largest, dsm_logits[dsm_old_count]);
+    if (index < dsm_next_count) {
+        // The two sums consume terms in input order and retained rank order.
+        dsm_terms[index] = vec2(
+            index < dsm_old_count ? exp(dsm_logits[index] - old_largest) : 0.0,
+            exp(dsm_logits[dsm_selected[index]] - largest)
+        );
+    }
+}
+
 void dsm_select() {
     // Compare the old mixture's predictive evidence with the new hypothesis.
     // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
     float old_largest = dsm_logits[dsm_selected[1]];
-    float old_total = 0.0;
-    for (uint i = 0u; i < dsm_old_count; i++) {
-        old_total += exp(dsm_logits[i] - old_largest);
+    vec2 sums = vec2(0.0);
+    for (uint i = 0u; i < dsm_next_count; i++) {
+        sums += dsm_terms[i];
     }
+    float old_total = sums.x;
     float log_old_predictive = old_largest + log(old_total) +
                                dsm_dt / DSM_SHOT_SECONDS;
     // Compare predictive explanations before the time-based cut prior. This
@@ -1854,10 +1868,7 @@ void dsm_select() {
     scene_hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY ? 1u : 0u;
     dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
 
-    float kept = 0.0;
-    for (uint i = 0u; i < dsm_next_count; i++) {
-        kept += exp(dsm_logits[dsm_selected[i]] - largest);
-    }
+    float kept = sums.y;
     dsm_log_kept = largest + log(kept);
 }
 
@@ -1897,6 +1908,10 @@ void hook() {
     barrier();
     if (dsm_operation == 2u && dsm_bad_history == 0u) {
         dsm_rank(tid);
+    }
+    barrier();
+    if (dsm_operation == 2u && dsm_bad_history == 0u) {
+        dsm_mass_terms(tid);
     }
     barrier();
     if (tid == 0u) {
