@@ -3279,19 +3279,21 @@ vec3 lut_coordinates_to_LAB(vec3 coordinates) {
 }
 
 vec3 atlas_to_RGB_lut_coordinates(ivec2 atlas_position) {
+    uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
-        atlas_position.x % FORWARD_LUT_SIZE,
-        atlas_position.x / FORWARD_LUT_SIZE,
+        column % uint(FORWARD_LUT_SIZE),
+        column / uint(FORWARD_LUT_SIZE),
         atlas_position.y - RGB_TO_LAB_ROW
     );
     return vec3(lut_texel) / float(FORWARD_LUT_LAST);
 }
 
 vec3 atlas_to_LAB_lut_coordinates(ivec2 atlas_position) {
+    uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
         atlas_position.y - LAB_TO_RGB_ROW,
-        atlas_position.x % REVERSE_CHROMA_LUT_SIZE,
-        atlas_position.x / REVERSE_CHROMA_LUT_SIZE
+        column % uint(REVERSE_CHROMA_LUT_SIZE),
+        column / uint(REVERSE_CHROMA_LUT_SIZE)
     );
     return vec3(
         float(lut_texel.x) / float(REVERSE_LIGHTNESS_LUT_LAST),
