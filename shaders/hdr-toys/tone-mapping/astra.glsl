@@ -3437,11 +3437,8 @@ bool finite_float(float value) {
 
 float stabilize_curve_value(int index, float target) {
     if (curve_temporal_bypass > 0u) {
-        float value = finite_float(target) ? target : 0.0;
-        // Publish the current display samples. Preserve the prior curve
-        // so a transient frame stays out of history.
-        curve_display_values[index] = value;
-        return value;
+        // Display the target while preserving history across a transient frame.
+        return finite_float(target) ? target : 0.0;
     }
     // Read history only when reset is inactive.
     bool history_valid = curve_temporal_reset == 0u &&
@@ -3453,7 +3450,6 @@ float stabilize_curve_value(int index, float target) {
 
     if (curve_temporal_reset > 0u || !history_valid) {
         curve_temporal_values[index] = target;
-        curve_display_values[index] = target;
         return target;
     }
 
@@ -3465,7 +3461,6 @@ float stabilize_curve_value(int index, float target) {
     // Fall back to the target if interpolation produces a non-finite value.
     value = finite_float(value) ? value : target;
     curve_temporal_values[index] = value;
-    curve_display_values[index] = value;
     return value;
 }
 
@@ -3473,6 +3468,10 @@ void generate_curve_lut(ivec2 atlas_position) {
     int index = atlas_position.x;
     float coordinate = float(index) / float(CURVE_SIZE - 1);
     float value = stabilize_curve_value(index, evaluate_tone_curve(coordinate));
+    // Only chroma contrast reads full-precision display samples for the slope.
+    if (contrast_bias != 0.0) {
+        curve_display_values[index] = value;
+    }
     store_atlas(atlas_position, vec3(value, 0.0, 0.0));
 }
 
