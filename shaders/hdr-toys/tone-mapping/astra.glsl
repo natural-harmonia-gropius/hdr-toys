@@ -1253,6 +1253,7 @@ uvec4 detect_matrix_active_region() {
     return uvec4(left, right, top, bottom);
 }
 
+// Active bounds store [left, right) and [top, bottom) in four bytes.
 uint pack_bounds(uvec4 bounds) {
     return bounds.x | (bounds.y << 8u) | (bounds.z << 16u) | (bounds.w << 24u);
 }
@@ -1274,18 +1275,18 @@ void update_active_region(uvec4 candidate) {
     uint role = measured_metering_enabled() ? 1u : 0u;
     uvec2 size = uvec2(HOOKED_size);
     bool finite_pts = !isnan(PTS) && !isinf(PTS);
-    bool restart = region_valid == 0u || !finite_pts || PTS < region_pts ||
-                   PTS - region_pts > 0.5 || role != region_for_output ||
-                   size != uvec2(region_width, region_height);
-    if (restart) {
+    bool history_restarted = region_valid == 0u || !finite_pts || PTS < region_pts ||
+                             PTS - region_pts > 0.5 || role != region_for_output ||
+                             size != uvec2(region_width, region_height);
+    if (history_restarted) {
         region_accepted = pack_bounds(full);
         region_candidate = region_accepted;
         region_since = PTS;
     }
     uint previous = region_accepted;
     uint packed = pack_bounds(candidate);
-    bool new_candidate = packed != region_candidate;
-    if (new_candidate) {
+    bool candidate_changed = packed != region_candidate;
+    if (candidate_changed) {
         region_candidate = packed;
         region_since = PTS;
     }
@@ -1296,7 +1297,10 @@ void update_active_region(uvec4 candidate) {
                            min(old.z, candidate.z), max(old.w, candidate.w));
     region_accepted = finite_pts && PTS - region_since >= 0.25
         ? packed : pack_bounds(expanded);
-    metered_region_changed = uint(new_candidate || region_accepted != previous || restart);
+    bool accepted_changed = region_accepted != previous;
+    // DSM starts a new history on candidate transitions, including those
+    // inside the crop holdoff where accepted bounds stay the same.
+    metered_region_changed = uint(history_restarted || candidate_changed || accepted_changed);
     metered_active_bounds = region_accepted;
     matrix_active_bounds = unpack_bounds(region_accepted);
     region_for_output = role;
@@ -1342,11 +1346,9 @@ void prepare_matrix_active_region(uint tid) {
     barrier();
 }
 
-bool matrix_zone_inside_active_region(uint x, uint y) {
-    return x >= matrix_active_bounds.x &&
-           x < matrix_active_bounds.y &&
-           y >= matrix_active_bounds.z &&
-           y < matrix_active_bounds.w;
+bool zone_inside_bounds(uvec2 zone, uvec4 bounds) {
+    return zone.x >= bounds.x && zone.x < bounds.y &&
+           zone.y >= bounds.z && zone.y < bounds.w;
 }
 
 float matrix_zone_neighbor_difference(uint index, float value) {
@@ -1396,7 +1398,7 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
 
     uint x = index % MATRIX_ZONE_COLUMNS;
     uint y = index / MATRIX_ZONE_COLUMNS;
-    if (!matrix_zone_inside_active_region(x, y)) {
+    if (!zone_inside_bounds(uvec2(x, y), matrix_active_bounds)) {
         return vec2(0.0);
     }
 
@@ -1773,7 +1775,7 @@ void dsm_prepare() {
         return;
     }
     // A diagnostic-only observation must not seed the next measured frame.
-    // Check the role before reusing a previous decision at the same PTS.
+    // Check role and region continuity before reusing a decision at the same PTS.
     uint role = measured_metering_enabled() ? 1u : 0u;
     if (dsm_for_output != role || metered_region_changed > 0u) {
         dsm_valid = 0u;
@@ -3830,6 +3832,15 @@ float exposed_metering_pq(float code, float exposure_to_m1) {
     return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), m2);
 }
 
+uvec4 unpack_bounds(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
+bool zone_inside_bounds(uvec2 zone, uvec4 bounds) {
+    return zone.x >= bounds.x && zone.x < bounds.y &&
+           zone.y >= bounds.z && zone.y < bounds.w;
+}
+
 void accumulate_preview_histogram() {
     uint tid = gl_LocalInvocationIndex;
     if (tid < PREVIEW_HISTOGRAM_SIZE) {
@@ -3840,9 +3851,7 @@ void accumulate_preview_histogram() {
     // Each lane visits a disjoint 2x2 block of the 512x288 metering map.
     ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 2;
     uvec2 zone = uvec2(origin) / 32u;
-    uint bounds = metered_active_bounds;
-    bool active_zone = zone.x >= (bounds & 255u) && zone.x < ((bounds >> 8u) & 255u) &&
-                       zone.y >= ((bounds >> 16u) & 255u) && zone.y < (bounds >> 24u);
+    bool active_zone = zone_inside_bounds(zone, unpack_bounds(metered_active_bounds));
     float exposure_to_m1 = pow(exposure_scale, m1);
     for (int y = 0; active_zone && y < 2; y++) {
         for (int x = 0; x < 2; x++) {
