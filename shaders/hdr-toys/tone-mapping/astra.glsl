@@ -220,8 +220,9 @@
 //!VAR uint region_candidate
 //!VAR float region_since
 //!VAR float region_pts
+//!VAR float region_interval
 //!STORAGE
-0000000000000000000000000000000000000000000000000000000000000000
+000000000000000000000000000000000000000000000000000000000000000000000000
 
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
@@ -1135,9 +1136,18 @@ void update_active_region(uvec4 candidate) {
     uint role = measured_metering_enabled() ? 1u : 0u;
     uvec2 size = uvec2(HOOKED_size);
     bool finite_pts = !isnan(PTS) && !isinf(PTS);
-    bool history_restarted = region_valid == 0u || !finite_pts || PTS < region_pts ||
-                             PTS - region_pts > 0.5 || role != region_for_output ||
-                             size != uvec2(region_width, region_height);
+    float elapsed = PTS - region_pts;
+    bool history_restarted = region_valid == 0u || !finite_pts || elapsed < 0.0 ||
+                             role != region_for_output || size != uvec2(region_width, region_height);
+    if (history_restarted) {
+        region_interval = 0.0;
+    } else if (elapsed > 0.0) {
+        // PTS is the only playback clock. Repeated slow steps establish cadence
+        // after the first long gap resets the crop. Redraws keep the last step.
+        float tolerance = min(0.5, 0.25 * region_interval);
+        history_restarted = elapsed > 0.5 && abs(elapsed - region_interval) > tolerance;
+        region_interval = elapsed;
+    }
     if (history_restarted) {
         region_accepted = pack_bounds(full);
         region_candidate = region_accepted;
