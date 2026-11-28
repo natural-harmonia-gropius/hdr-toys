@@ -3444,8 +3444,7 @@ vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
 
 bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
     vec3 rgb = boundary_inverse_rgb(ratio, lightness_index);
-    return !any(isnan(rgb)) && !any(isinf(rgb)) &&
-           all(greaterThanEqual(rgb, vec3(0.0)));
+    return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
 }
 
 float find_chroma_boundary(vec2 direction, int lightness_index) {
