@@ -3442,9 +3442,12 @@ vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
                        min(weight.x, weight.y) * (v2 - v1));
 }
 
-bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
-    vec3 rgb = boundary_inverse_rgb(ratio, lightness_index);
+bool boundary_rgb_is_valid(vec3 rgb) {
     return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
+}
+
+bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
+    return boundary_rgb_is_valid(boundary_inverse_rgb(ratio, lightness_index));
 }
 
 float find_chroma_boundary(vec2 direction, int lightness_index) {
@@ -3479,6 +3482,45 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     return lower;
 }
 
+// As Jhk approaches a zero black point from above, the first nonblack
+// row contributes the texel at ceil(position) in chroma texel coordinates.
+// Its RGB signs stay fixed until the ray crosses a grid line on either
+// axis. Visit each interval in order because a ray can reenter the gamut.
+float find_black_row_chroma_boundary(vec2 direction) {
+    vec2 direction_magnitude = max(abs(direction), vec2(1e-9));
+    vec2 limit = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT);
+    vec2 extent = limit / direction_magnitude;
+    float ratio_max = min(extent.x, extent.y);
+    vec2 encoded_step = (limit / (limit + AB_RATIO_SCALE)) /
+                        (0.5 * float(REVERSE_CHROMA_LUT_LAST));
+    vec2 next_knot = vec2(1.0);
+    float entry_ratio = 0.0;
+
+    // From the grid center each axis can cross at most half its intervals.
+    for (int knot = 0; knot <= REVERSE_CHROMA_LUT_LAST; knot++) {
+        vec2 encoded_knot = next_knot * encoded_step;
+        // Invert the shaper to compare the two crossings in C/Jhk.
+        vec2 crossings = (AB_RATIO_SCALE * encoded_knot) /
+                         (max(1.0 - encoded_knot, vec2(1e-9)) * direction_magnitude);
+        float next_ratio = min(min(crossings.x, crossings.y), ratio_max);
+        float probe = 0.5 * (entry_ratio + next_ratio);
+        vec2 ratio = direction * probe;
+        vec2 position = vec2(encode_signed_coordinate(ratio.x, A_RATIO_LIMIT),
+                             encode_signed_coordinate(ratio.y, B_RATIO_LIMIT)) *
+                        float(REVERSE_CHROMA_LUT_LAST);
+        vec3 rgb = LUTS_mul * boundary_fetch_rgb(ivec3(1, ivec2(ceil(position))));
+        if (!boundary_rgb_is_valid(rgb)) {
+            return entry_ratio;
+        }
+        if (next_ratio >= ratio_max) {
+            break;
+        }
+        next_knot += vec2(lessThanEqual(crossings, vec2(next_ratio)));
+        entry_ratio = next_ratio;
+    }
+    return ratio_max;
+}
+
 void hook() {
     ivec2 position = ivec2(gl_GlobalInvocationID.xy);
     if (position.x >= BOUNDARY_HUE_INTERVALS ||
@@ -3489,13 +3531,9 @@ void hook() {
                 float(BOUNDARY_HUE_INTERVALS);
     vec2 direction = vec2(cos(hue), sin(hue));
 
-    // A zero-lightness row contains only black regardless of its a/b ratio.
-    // Use the next row's ratio there; reconstructed chroma still tends to 0.
-    int lightness_index = position.y;
-    if (lightness_index == 0 && output_min_j <= 0.0) {
-        lightness_index = 1;
-    }
-    float boundary = find_chroma_boundary(direction, lightness_index);
+    float boundary = position.y == 0 && output_min_j <= 0.0
+        ? find_black_row_chroma_boundary(direction)
+        : find_chroma_boundary(direction, position.y);
 
     // Leave room for rounding when the scalar boundary texture is half-float.
     // Interpolation can still overestimate a curved boundary; the final pass
