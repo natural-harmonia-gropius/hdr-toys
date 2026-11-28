@@ -2732,11 +2732,9 @@ const float REVERSE_LUT_HK_LIGHTNESS_MARGIN = 0.0096;
 
 void publish_output_lightness_range() {
     output_max_j = I_to_J(iz_eotf_inv(reference_white));
-    output_min_j = I_to_J(
-        iz_eotf_inv(
-            contrast_ratio > 0.0 ? reference_white / contrast_ratio : 0.0
-        )
-    );
+    output_min_j = contrast_ratio > 0.0
+        ? I_to_J(iz_eotf_inv(reference_white / contrast_ratio))
+        : 0.0;
     output_reverse_max_jhk = output_max_j +
         hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
 }
