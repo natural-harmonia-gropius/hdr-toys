@@ -757,6 +757,8 @@ uint matrix_zone_bin_count(uint packed_value) {
     return packed_value & MATRIX_ZONE_COUNT_MASK;
 }
 
+// Estimate a partially retained bin's contribution using its mean.
+// Each bin stores only its sample count and sum.
 float matrix_zone_retained_sum(
     uint packed_value,
     uint sample_count,
