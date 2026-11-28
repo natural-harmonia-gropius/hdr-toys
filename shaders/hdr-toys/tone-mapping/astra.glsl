@@ -2829,26 +2829,31 @@ float apply_exposure_to_pq(float value, float scale) {
     return metadata_nits_to_pq(pq_eotf(value) * scale);
 }
 
-void apply_exposure_to_range(inout MeteringMetrics metrics, float scale) {
-    if (scale == 1.0) {
-        return;
-    }
+struct ExposedPQRange {
+    float black;
+    float peak_rgb;
+};
 
-    metrics.maximum = apply_exposure_to_pq(metrics.maximum, scale);
-    metrics.max_rgb = apply_exposure_to_pq(metrics.max_rgb, scale);
-    metrics.minimum = apply_exposure_to_pq(metrics.minimum, scale);
+ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float scale) {
+    if (scale == 1.0) {
+        return ExposedPQRange(black_pq, peak_rgb_pq);
+    }
+    return ExposedPQRange(
+        apply_exposure_to_pq(black_pq, scale),
+        apply_exposure_to_pq(peak_rgb_pq, scale)
+    );
 }
 
-void publish_metering_metadata(MeteringMetrics metrics) {
-    exposed_max_i = metrics.max_rgb;
-    exposed_min_i = metrics.minimum;
+void publish_curve_input_range(ExposedPQRange endpoints) {
+    exposed_max_i = endpoints.peak_rgb;
+    exposed_min_i = endpoints.black;
     // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
     // The input range includes the output black and white anchors.
     input_max_j = max(
-        I_to_J(iz_eotf_inv(pq_eotf(exposed_max_i))), output_max_j
+        I_to_J(iz_eotf_inv(pq_eotf(endpoints.peak_rgb))), output_max_j
     );
     input_min_j = min(
-        I_to_J(iz_eotf_inv(pq_eotf(exposed_min_i))), output_min_j
+        I_to_J(iz_eotf_inv(pq_eotf(endpoints.black))), output_min_j
     );
 }
 
@@ -2900,8 +2905,10 @@ void update_metering_metadata() {
         64.0
     );
     exposure_scale = exp2(exposure_ev);
-    apply_exposure_to_range(metrics, exposure_scale);
-    publish_metering_metadata(metrics);
+    ExposedPQRange endpoints = expose_curve_endpoints(
+        metrics.minimum, metrics.max_rgb, exposure_scale
+    );
+    publish_curve_input_range(endpoints);
 }
 
 void hook() { update_metering_metadata(); }
