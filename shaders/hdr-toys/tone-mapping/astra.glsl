@@ -2159,101 +2159,86 @@ bool measured_metering_enabled() {
            (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
 }
 
-bool full_metering_enabled() {
-    return enable_metering > 1 && measured_metering_enabled();
-}
-
-MeteringMetrics resolve_metering_metrics() {
+MeteringMetrics resolve_metering_metrics(bool use_measured) {
     MeteringMetrics metrics;
-    float pq_peak = sanitize_metadata_pq(max_pq_y);
-    float pq_average = sanitize_metadata_pq(avg_pq_y);
-    vec3 scene_max_rgb = sanitize_metadata_nits(
-        vec3(scene_max_r, scene_max_g, scene_max_b)
-    );
-    float scene_average = sanitize_metadata_nits(scene_avg);
-    float static_max_cll = sanitize_metadata_nits(max_cll);
-    float static_max_luma = sanitize_metadata_nits(max_luma);
-    float static_min_luma = sanitize_metadata_nits(min_luma);
-    bool has_pq_peak = pq_peak > 0.0;
-    bool has_scene_peak = any(greaterThan(scene_max_rgb, vec3(0.0)));
-
-    // Match the intensity-map pass's peak-metadata test.
-    // Preview computes measurements without changing this selection.
-    bool use_measured = measured_metering_enabled();
-    bool use_full_measured = full_metering_enabled();
-
     if (use_measured) {
         metrics.maximum = to_float(metered_max_i);
-    } else if (has_pq_peak) {
-        metrics.maximum = pq_peak;
-    } else if (has_scene_peak) {
-        metrics.maximum = metadata_nits_to_pq(RGB_to_Y(scene_max_rgb));
-    } else if (static_max_cll > 0.0) {
-        metrics.maximum = metadata_nits_to_pq(static_max_cll);
-    } else if (static_max_luma > 0.0) {
-        metrics.maximum = metadata_nits_to_pq(static_max_luma);
-    } else {
-        metrics.maximum = pq_eotf_inv(1000.0);
-    }
-
-    if (use_measured) {
         metrics.max_rgb = uintBitsToFloat(metered_max_rgb);
-    } else if (has_scene_peak) {
-        metrics.max_rgb = metadata_nits_to_pq(
-            max(max(scene_max_rgb.r, scene_max_rgb.g), scene_max_rgb.b)
-        );
-    } else {
-        metrics.max_rgb = metrics.maximum;
-    }
-
-    if (use_measured) {
         metrics.minimum = to_float(metered_min_i);
-    } else if (static_min_luma > 0.0) {
-        metrics.minimum = metadata_nits_to_pq(static_min_luma);
+        if (enable_metering > 1) {
+            metrics.average = to_float(metered_avg_i);
+            metrics.histogram_average = sanitize_metadata_pq(
+                metered_histogram_average
+            );
+            metrics.matrix_average = sanitize_metadata_pq(
+                metered_matrix_average
+            );
+            metrics.matrix_weight = sanitize_bounded(
+                metered_matrix_blend,
+                0.0,
+                1.0
+            );
+            metrics.median = to_float(metered_median_i);
+            metrics.diffuse_white = to_float(metered_diffuse_white_i);
+            normalize_metering_metrics(metrics);
+            return metrics;
+        }
     } else {
-        metrics.minimum = 0.0;
+        float pq_peak = sanitize_metadata_pq(max_pq_y);
+        vec3 scene_max_rgb = sanitize_metadata_nits(
+            vec3(scene_max_r, scene_max_g, scene_max_b)
+        );
+        float static_max_cll = sanitize_metadata_nits(max_cll);
+        float static_max_luma = sanitize_metadata_nits(max_luma);
+        float static_min_luma = sanitize_metadata_nits(min_luma);
+        bool has_pq_peak = pq_peak > 0.0;
+        bool has_scene_peak = any(greaterThan(scene_max_rgb, vec3(0.0)));
+        if (has_pq_peak) {
+            metrics.maximum = pq_peak;
+        } else if (has_scene_peak) {
+            metrics.maximum = metadata_nits_to_pq(RGB_to_Y(scene_max_rgb));
+        } else if (static_max_cll > 0.0) {
+            metrics.maximum = metadata_nits_to_pq(static_max_cll);
+        } else if (static_max_luma > 0.0) {
+            metrics.maximum = metadata_nits_to_pq(static_max_luma);
+        } else {
+            metrics.maximum = pq_eotf_inv(1000.0);
+        }
+
+        if (has_scene_peak) {
+            metrics.max_rgb = metadata_nits_to_pq(
+                max(max(scene_max_rgb.r, scene_max_rgb.g), scene_max_rgb.b)
+            );
+        } else {
+            metrics.max_rgb = metrics.maximum;
+        }
+
+        if (static_min_luma > 0.0) {
+            metrics.minimum = metadata_nits_to_pq(static_min_luma);
+        } else {
+            metrics.minimum = 0.0;
+        }
     }
 
-    if (use_full_measured) {
-        metrics.average = to_float(metered_avg_i);
-    } else if (pq_average > 0.0) {
+    float pq_average = sanitize_metadata_pq(avg_pq_y);
+    float scene_average = sanitize_metadata_nits(scene_avg);
+    if (pq_average > 0.0) {
         metrics.average = pq_average;
     } else if (scene_average > 0.0) {
         metrics.average = metadata_nits_to_pq(scene_average);
-    // MaxFALL summarizes the brightest frame average across the title.
-    // Without a current average, leave the average unavailable.
     } else {
+        // MaxFALL describes the brightest frame average across the title.
         metrics.average = 0.0;
     }
 
-    // The separate averages and percentile statistics only exist in the full
-    // measurement path. Metadata paths retain the original single-exposure
-    // behavior by assigning the resolved average to both branches and giving
-    // the matrix branch zero weight.
-    if (use_full_measured) {
-        metrics.histogram_average = sanitize_metadata_pq(
-            metered_histogram_average
-        );
-        metrics.matrix_average = sanitize_metadata_pq(
-            metered_matrix_average
-        );
-        metrics.matrix_weight = sanitize_bounded(
-            metered_matrix_blend,
-            0.0,
-            1.0
-        );
-        metrics.median = to_float(metered_median_i);
-        metrics.diffuse_white = to_float(metered_diffuse_white_i);
-    } else {
-        metrics.histogram_average = metrics.average;
-        metrics.matrix_average = metrics.average;
-        metrics.matrix_weight = 0.0;
-        metrics.median = 0.0;
-        metrics.diffuse_white = 0.0;
-    }
+    // Metadata supplies one average for exposure, even with measured endpoints.
+    metrics.histogram_average = metrics.average;
+    metrics.matrix_average = metrics.average;
+    metrics.matrix_weight = 0.0;
+    metrics.median = 0.0;
+    metrics.diffuse_white = 0.0;
 
     normalize_metering_metrics(metrics);
-
     return metrics;
 }
 
@@ -2759,6 +2744,7 @@ void publish_output_lightness_range() {
 
 void update_metering_metadata() {
     bool temporal = temporal_stable_duration > 0.0;
+    // Preview can request measurements independently of the output source.
     bool measured = measured_metering_enabled();
     invalidate_inactive_metering_history(measured || preview_metering > 0u, temporal);
     OutputSceneResponse scene = read_output_scene_response(temporal && measured);
@@ -2768,7 +2754,7 @@ void update_metering_metadata() {
     }
     publish_output_lightness_range();
 
-    MeteringMetrics metrics = resolve_metering_metrics();
+    MeteringMetrics metrics = resolve_metering_metrics(measured);
     float target_ev = resolve_exposure(metrics);
     bool automatic = automatic_exposure_enabled(metrics);
     ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
