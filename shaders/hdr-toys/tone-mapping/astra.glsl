@@ -655,8 +655,8 @@ void fetch_metering_quad(
 }
 
 void clear_workgroup_histogram(uint tid) {
-    for (uint i = tid; i < 1024u; i += 256u) {
-        shistogram[i] = 0u;
+    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+        shistogram[tid + offset] = 0u;
     }
     if (tid == 0u) {
         smax_rgb = 0u;
