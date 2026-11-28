@@ -204,7 +204,6 @@
 //!VAR float metered_histogram_average
 //!VAR float metered_matrix_average
 //!VAR float metered_matrix_blend
-//!VAR uint metered_zones_valid
 //!VAR uint metered_region_changed
 //!VAR uint metered_active_bounds
 //!STORAGE
@@ -698,7 +697,6 @@ void clear_metering_histogram_bin(uint index) {
     }
     if (index == 0u) {
         metered_max_rgb = 0u;
-        metered_zones_valid = 0u;
     }
 }
 
@@ -974,9 +972,6 @@ void publish_matrix_zone(uint tid, uint zone_index) {
             float(max(upper_target - trim, 1u));
         metered_zone_spread[zone_index] = float(zone_high_bin - zone_low_bin) /
             float(MATRIX_ZONE_HISTOGRAM_SIZE - 1u);
-        if (zone_index == 0u) {
-            metered_zones_valid = 1u;
-        }
     }
 }
 
@@ -1205,31 +1200,26 @@ uvec2 matrix_horizontal_bounds() {
 }
 
 uvec4 detect_matrix_active_region() {
-    uint left = 0u;
-    uint right = MATRIX_ZONE_COLUMNS;
+    uvec2 horizontal = matrix_horizontal_bounds();
+    uint left = horizontal.x;
+    uint right = horizontal.y;
     uint top = 0u;
     uint bottom = MATRIX_ZONE_ROWS;
 
-    if (metered_zones_valid > 0u) {
-        uvec2 horizontal = matrix_horizontal_bounds();
-        left = horizontal.x;
-        right = horizontal.y;
-
-        if (right > left &&
-            right - left >= METERING_ACTIVE_COLUMNS_MIN) {
-            for (uint y = 0u; y < MATRIX_ZONE_ROWS; y++) {
-                if (matrix_border_rows[y] <
-                    METERING_BORDER_OCCUPANCY_MIN) {
-                    break;
-                }
-                top = y + 1u;
+    if (right > left &&
+        right - left >= METERING_ACTIVE_COLUMNS_MIN) {
+        for (uint y = 0u; y < MATRIX_ZONE_ROWS; y++) {
+            if (matrix_border_rows[y] <
+                METERING_BORDER_OCCUPANCY_MIN) {
+                break;
             }
-            for (int y = int(MATRIX_ZONE_ROWS) - 1; y >= 0; y--) {
-                if (matrix_border_rows[y] < METERING_BORDER_OCCUPANCY_MIN) {
-                    break;
-                }
-                bottom = uint(y);
+            top = y + 1u;
+        }
+        for (int y = int(MATRIX_ZONE_ROWS) - 1; y >= 0; y--) {
+            if (matrix_border_rows[y] < METERING_BORDER_OCCUPANCY_MIN) {
+                break;
             }
+            bottom = uint(y);
         }
     }
 
@@ -1307,8 +1297,7 @@ void prepare_matrix_active_region(uint tid) {
     if (tid < MATRIX_ZONE_COLUMNS) {
         uint mask = 0u;
         for (uint y = 0u; y < MATRIX_ZONE_ROWS; y++) {
-            if (metered_zones_valid > 0u &&
-                matrix_zone_looks_like_border(y * MATRIX_ZONE_COLUMNS + tid)) {
+            if (matrix_zone_looks_like_border(y * MATRIX_ZONE_COLUMNS + tid)) {
                 mask |= 1u << y;
             }
         }
@@ -1385,7 +1374,7 @@ float matrix_difference_confidence(float difference) {
 vec2 matrix_zone_partial(uint index, float reference_average) {
     bool enabled = enable_metering > 1u &&
                    (auto_exposure_anchor > 0.0 || preview_metering > 0u);
-    if (!enabled || metered_zones_valid == 0u || index >= MATRIX_ZONE_COUNT) {
+    if (!enabled || index >= MATRIX_ZONE_COUNT) {
         return vec2(0.0);
     }
 
@@ -1781,7 +1770,6 @@ void dsm_prepare() {
     uint p80 = metered_scene_diffuse_white_bin;
     // Normal output only uses matrix zones requested by the exposure policy.
     bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
-                        metered_zones_valid > 0u &&
                         metered_matrix_blend > 0.0 &&
                         dsm_finite(metered_matrix_average) &&
                         metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
@@ -4859,10 +4847,6 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
 }
 
 vec4 draw_matrix_metering(vec2 position) {
-    if (metered_zones_valid == 0u) {
-        return vec4(0.0);
-    }
-
     vec2 matrix_size = vec2(PREVIEW_MATRIX_SIZE);
     vec2 clamped_position = clamp(
         position,
