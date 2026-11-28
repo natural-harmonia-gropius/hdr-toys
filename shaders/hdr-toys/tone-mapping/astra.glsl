@@ -1135,13 +1135,15 @@ void update_active_region(uvec4 candidate) {
     const uvec4 full = uvec4(0u, 16u, 0u, 9u);
     uint role = measured_metering_enabled() ? 1u : 0u;
     uvec2 size = uvec2(HOOKED_size);
+    const float pts_epsilon = 1e-6;
     bool finite_pts = !isnan(PTS) && !isinf(PTS);
     float elapsed = PTS - region_pts;
-    bool history_restarted = region_valid == 0u || !finite_pts || elapsed < 0.0 ||
+    bool pts_advanced = elapsed > pts_epsilon;
+    bool history_restarted = region_valid == 0u || !finite_pts || elapsed < -pts_epsilon ||
                              role != region_for_output || size != uvec2(region_width, region_height);
     if (history_restarted) {
         region_interval = 0.0;
-    } else if (elapsed > 0.0) {
+    } else if (pts_advanced) {
         // PTS is the only playback clock. Repeated slow steps establish cadence
         // after the first long gap resets the crop. Redraws keep the last step.
         float tolerance = min(0.5, 0.25 * region_interval);
@@ -1176,7 +1178,9 @@ void update_active_region(uvec4 candidate) {
     region_for_output = role;
     region_width = size.x;
     region_height = size.y;
-    region_pts = PTS;
+    if (history_restarted || pts_advanced) {
+        region_pts = PTS;
+    }
     region_valid = uint(finite_pts);
 }
 
