@@ -2807,7 +2807,7 @@ void hook() { update_metering_metadata(); }
 //!SAVE LUTS
 //!WIDTH 4225
 //!HEIGHT 195
-//!COMPUTE 32 8
+//!COMPUTE 128 1
 //!DESC tone mapping (astra, lut generation)
 
 const float m1 = 2610.0 / 4096.0 / 4.0;
