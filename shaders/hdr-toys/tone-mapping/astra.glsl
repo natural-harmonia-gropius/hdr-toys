@@ -1557,9 +1557,9 @@ void hook() { reduce_metering_statistics(); }
 //!BIND SCENE_DSM
 //!BIND SCENE_RESPONSE
 //!SAVE EMPTY
-//!WIDTH 64
+//!WIDTH 32
 //!HEIGHT 1
-//!COMPUTE 64 1 64 1
+//!COMPUTE 32 1 32 1
 //!WHEN temporal_stable_duration 0 >
 //!DESC metering (scene adaptation)
 
@@ -1618,7 +1618,6 @@ shared float dsm_dt;
 shared float dsm_log_hazard;
 shared float dsm_log_kept;
 shared float dsm_log_outlier;
-shared float dsm_prior_normal;
 shared vec4 dsm_new_prior_precision;
 shared vec4 dsm_new_prior_information;
 
@@ -1749,24 +1748,25 @@ float dsm_prior_log_normal(vec4 w, out bool core) {
 // Choose the new-shot state prior by the normal-component responsibility.
 // This is a hard assignment, not a full posterior mixture; the state stays
 // one Gaussian per hypothesis.
-void dsm_set_prior() {
+void dsm_prepare_new_hypothesis() {
     bool core;
-    dsm_prior_normal = dsm_prior_log_normal(dsm_z, core) +
-                       log(1.0 - DSM_CONTAMINATION);
+    float prior_normal = dsm_prior_log_normal(dsm_z, core) +
+                         log(1.0 - DSM_CONTAMINATION);
     dsm_new_prior_precision = core
         ? DSM_PRIOR_PRECISION : vec4(1.0 / DSM_PRIOR_BROAD_VARIANCE);
     dsm_new_prior_information = core
         ? DSM_PRIOR_INFORMATION : vec4(0.0);
+
+    // Thread zero seeds the extra candidate so every lane can score an old hypothesis.
+    if (dsm_operation == 2u) {
+        float log_predictive = dsm_log_add_exp(prior_normal, dsm_log_outlier);
+        dsm_logits[dsm_old_count] = dsm_log_hazard + log_predictive;
+        dsm_ages[dsm_old_count] = 0.0;
+    }
 }
 
 void dsm_candidate(uint index) {
-    if (index > dsm_old_count) {
-        return;
-    }
-    if (index == dsm_old_count) {
-        float q_prior = dsm_log_add_exp(dsm_prior_normal, dsm_log_outlier);
-        dsm_logits[index] = dsm_log_hazard + q_prior;
-        dsm_ages[index] = 0.0;
+    if (index >= dsm_old_count) {
         return;
     }
     uint slot = dsm_read_bank * DSM_CAPACITY + index;
@@ -1890,7 +1890,7 @@ void hook() {
         return;
     }
     if (tid == 0u) {
-        dsm_set_prior();
+        dsm_prepare_new_hypothesis();
     }
     barrier();
     if (dsm_operation == 2u) {
