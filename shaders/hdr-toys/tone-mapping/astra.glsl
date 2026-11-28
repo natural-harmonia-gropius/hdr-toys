@@ -1072,8 +1072,6 @@ shared uint black_bin;
 shared uint white_bin;
 shared uint median_bin;
 shared uint diffuse_white_bin;
-shared uint scene_median_bin;
-shared uint scene_diffuse_white_bin;
 
 shared vec2 matrix_partial[METERING_REDUCTION_SIZE];
 shared uvec4 matrix_active_bounds;
@@ -1564,23 +1562,6 @@ void locate_percentiles(uint tid, uint first, uvec4 counts) {
             diffuse_white_target
         );
     }
-
-    // DSM uses the actual histogram count and bin centers on a 1024-step
-    // scale. Reuse this prefix scan without changing the exposure quantiles.
-    uint scene_median_target = percentile_target(total, 0.5);
-    uint scene_diffuse_white_target = percentile_target(total, 0.8);
-    if (cumulative_before < scene_median_target &&
-        cumulative >= scene_median_target) {
-        scene_median_bin = find_percentile_bin(
-            counts, first, cumulative_before, scene_median_target
-        );
-    }
-    if (cumulative_before < scene_diffuse_white_target &&
-        cumulative >= scene_diffuse_white_target) {
-        scene_diffuse_white_bin = find_percentile_bin(
-            counts, first, cumulative_before, scene_diffuse_white_target
-        );
-    }
 }
 
 void reduce_histogram_statistics(
@@ -1593,8 +1574,6 @@ void reduce_histogram_statistics(
         white_bin = METERING_HISTOGRAM_SIZE - 1u;
         median_bin = 0u;
         diffuse_white_bin = METERING_HISTOGRAM_SIZE - 1u;
-        scene_median_bin = 0u;
-        scene_diffuse_white_bin = 0u;
     }
 
     scan_histogram_blocks(tid, sum_histogram_block(counts));
@@ -1617,8 +1596,9 @@ void reduce_histogram_statistics(
     if (tid == 0u) {
         uint global_retained = global_targets.y - global_targets.x;
         metered_histogram_count = global_total;
-        metered_scene_median_bin = scene_median_bin;
-        metered_scene_diffuse_white_bin = scene_diffuse_white_bin;
+        // DSM uses the same P50/P80 bins and encodes an empty histogram as zero.
+        metered_scene_median_bin = median_bin;
+        metered_scene_diffuse_white_bin = global_total > 0u ? diffuse_white_bin : 0u;
         histogram_average = average_partial[0] /
                             float(max(global_retained, 1u));
         metered_min_i = black_bin << 2u;
