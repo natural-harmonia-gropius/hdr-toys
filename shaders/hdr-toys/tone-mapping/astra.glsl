@@ -3762,35 +3762,21 @@ void select_tetrahedron(
     out ivec3 third_offset,
     out vec3 weights
 ) {
-    if (fraction.x >= fraction.y) {
-        if (fraction.y >= fraction.z) {
-            second_offset = ivec3(1, 0, 0);
-            third_offset = ivec3(1, 1, 0);
-            weights = fraction.xyz;
-        } else if (fraction.x >= fraction.z) {
-            second_offset = ivec3(1, 0, 0);
-            third_offset = ivec3(1, 0, 1);
-            weights = fraction.xzy;
-        } else {
-            second_offset = ivec3(0, 0, 1);
-            third_offset = ivec3(1, 0, 1);
-            weights = fraction.zxy;
-        }
-    } else {
-        if (fraction.x >= fraction.z) {
-            second_offset = ivec3(0, 1, 0);
-            third_offset = ivec3(1, 1, 0);
-            weights = fraction.yxz;
-        } else if (fraction.y >= fraction.z) {
-            second_offset = ivec3(0, 1, 0);
-            third_offset = ivec3(0, 1, 1);
-            weights = fraction.yzx;
-        } else {
-            second_offset = ivec3(0, 0, 1);
-            third_offset = ivec3(0, 1, 1);
-            weights = fraction.zyx;
-        }
-    }
+    // Step along the largest axis first, then the two largest axes.
+    // Equal fractions step in x, y, z order.
+    bool x_ge_y = fraction.x >= fraction.y;
+    bool x_ge_z = fraction.x >= fraction.z;
+    bool y_ge_z = fraction.y >= fraction.z;
+    second_offset = ivec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
+    third_offset = ivec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
+
+    float xy_min = min(fraction.x, fraction.y);
+    float xy_max = max(fraction.x, fraction.y);
+    weights = vec3(
+        max(xy_max, fraction.z),
+        max(xy_min, min(xy_max, fraction.z)),
+        min(xy_min, fraction.z)
+    );
 }
 
 vec3 sample_vectorscope_rgb_to_jab(vec3 absolute_rgb) {
@@ -4111,35 +4097,21 @@ void select_tetrahedron(
     out ivec3 third_offset,
     out vec3 weights
 ) {
-    if (fraction.x >= fraction.y) {
-        if (fraction.y >= fraction.z) {
-            second_offset = ivec3(1, 0, 0);
-            third_offset = ivec3(1, 1, 0);
-            weights = fraction.xyz;
-        } else if (fraction.x >= fraction.z) {
-            second_offset = ivec3(1, 0, 0);
-            third_offset = ivec3(1, 0, 1);
-            weights = fraction.xzy;
-        } else {
-            second_offset = ivec3(0, 0, 1);
-            third_offset = ivec3(1, 0, 1);
-            weights = fraction.zxy;
-        }
-    } else {
-        if (fraction.x >= fraction.z) {
-            second_offset = ivec3(0, 1, 0);
-            third_offset = ivec3(1, 1, 0);
-            weights = fraction.yxz;
-        } else if (fraction.y >= fraction.z) {
-            second_offset = ivec3(0, 1, 0);
-            third_offset = ivec3(0, 1, 1);
-            weights = fraction.yzx;
-        } else {
-            second_offset = ivec3(0, 0, 1);
-            third_offset = ivec3(0, 1, 1);
-            weights = fraction.zyx;
-        }
-    }
+    // Step along the largest axis first, then the two largest axes.
+    // Equal fractions step in x, y, z order.
+    bool x_ge_y = fraction.x >= fraction.y;
+    bool x_ge_z = fraction.x >= fraction.z;
+    bool y_ge_z = fraction.y >= fraction.z;
+    second_offset = ivec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
+    third_offset = ivec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
+
+    float xy_min = min(fraction.x, fraction.y);
+    float xy_max = max(fraction.x, fraction.y);
+    weights = vec3(
+        max(xy_max, fraction.z),
+        max(xy_min, min(xy_max, fraction.z)),
+        min(xy_min, fraction.z)
+    );
 }
 
 vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
