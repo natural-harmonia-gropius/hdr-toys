@@ -250,7 +250,6 @@
 //!VAR float exposure_temporal_variance
 //!VAR uint exposure_temporal_pts
 //!VAR uint exposure_temporal_valid
-//!VAR uint exposure_protection_pts
 //!VAR uint exposure_protection_valid
 //!VAR uint exposure_protection_run
 //!VAR float exposure_previous_target
@@ -2422,6 +2421,7 @@ struct ExposureFilterStep {
     float filtered_ev;
     float previous_ev;
     bool has_previous;
+    bool repeated_pts;
 };
 
 struct ExposureDecision {
@@ -2474,10 +2474,9 @@ ExposureDecision protect_auto_exposure(
         invalidate_exposure_protection();
         return ExposureDecision(step.filtered_ev, false);
     }
-    uint pts_bits = floatBitsToUint(PTS);
     // A repeated PTS must consume the same decision. The pre-step state is
     // gone after the first dispatch updated the filter, so latch the result.
-    if (exposure_protection_valid > 0u && exposure_protection_pts == pts_bits) {
+    if (exposure_protection_valid > 0u && step.repeated_pts) {
         bool protected_frame = exposure_protection_run > 0u;
         float display_ev = protected_frame ? clamp(target, -64.0, 64.0) : step.filtered_ev;
         return ExposureDecision(display_ev, protected_frame);
@@ -2509,7 +2508,6 @@ ExposureDecision protect_auto_exposure(
     exposure_protection_run = protected_frame
         ? min(exposure_protection_run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u
         : 0u;
-    exposure_protection_pts = pts_bits;
     exposure_protection_valid = 1u;
     exposure_previous_target = target;
     // Use the same EV as a confirmed cut, without writing the WoLF state.
@@ -2538,7 +2536,7 @@ ExposureFilterStep reset_auto_exposure(float target) {
     // starts a new decision, including a seek back to the beginning.
     invalidate_exposure_protection();
     exposure_previous_target = target;
-    return ExposureFilterStep(target, target, false);
+    return ExposureFilterStep(target, target, false, false);
 }
 
 // Continuous-time adaptation of WoLF's IMQ observation weighting:
@@ -2591,7 +2589,7 @@ ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputS
     if (!finite_float(PTS)) {
         // Bypass smoothing on invalid PTS. The next finite PTS sets a new baseline.
         exposure_temporal_valid = 0u;
-        return ExposureFilterStep(target, target, false);
+        return ExposureFilterStep(target, target, false, false);
     }
 
     if (!automatic || temporal_stable_duration <= 0.0) {
@@ -2606,7 +2604,7 @@ ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputS
 
     float delta_time = PTS - uintBitsToFloat(exposure_temporal_pts);
     if (abs(delta_time) <= EXPOSURE_PTS_EPSILON) {
-        return ExposureFilterStep(exposure_temporal_ev, exposure_temporal_ev, true);
+        return ExposureFilterStep(exposure_temporal_ev, exposure_temporal_ev, true, true);
     }
 
     if (delta_time < 0.0 || delta_time > temporal_stable_duration ||
@@ -2626,7 +2624,7 @@ ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputS
     );
     exposure_temporal_ev = mix(exposure_temporal_ev, target, alpha);
     exposure_temporal_pts = floatBitsToUint(PTS);
-    return ExposureFilterStep(exposure_temporal_ev, previous_ev, true);
+    return ExposureFilterStep(exposure_temporal_ev, previous_ev, true, false);
 }
 
 void record_curve_temporal_pts() {
