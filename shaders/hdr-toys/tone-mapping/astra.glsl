@@ -436,8 +436,8 @@ vec3 metering_area_axis(float position, float scale, float size) {
     float left = position * size - 0.5 * scale;
     float first = floor(left);
     float right = left + scale;
-    float w0 = min(first + 1.0, right) - left;
-    float w1 = max(min(first + 2.0, right) - (first + 1.0), 0.0);
+    float w0 = first + 1.0 - left;
+    float w1 = min(first + 2.0, right) - (first + 1.0);
     float w2 = max(right - (first + 2.0), 0.0);
     float pair = w0 + w1;
 
