@@ -254,7 +254,6 @@
 //!VAR uint exposure_protection_state
 //!VAR uint exposure_protection_run
 //!VAR float exposure_previous_target
-//!VAR uint exposure_target_valid
 //!STORAGE
 
 //!BUFFER CURVE_TEMPORAL
@@ -2574,11 +2573,9 @@ ExposureDecision protect_auto_exposure(
     // whose ordinary step already closed half of the gap.
     float previous_ev = step.has_previous ? step.previous_ev : step.filtered_ev;
     float residual = abs(previous_ev - target);
-    // Starting protection requires an EV target step or no previous target.
-    // Filter lag alone is insufficient.
-    bool target_step = exposure_target_valid == 0u ||
-                       abs(target - exposure_previous_target) >=
-                           EXPOSURE_PROTECTION_TARGET_STEP_EV;
+    // Reset establishes the previous target. Filter lag alone cannot start protection.
+    bool target_step = abs(target - exposure_previous_target) >=
+                       EXPOSURE_PROTECTION_TARGET_STEP_EV;
     bool base = !scene.hard_cut &&
                 target_step &&
                 scene.change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
@@ -2598,7 +2595,6 @@ ExposureDecision protect_auto_exposure(
     exposure_protection_valid = 1u;
     exposure_protection_state = protected_frame ? 1u : 0u;
     exposure_previous_target = target;
-    exposure_target_valid = 1u;
     // Use the same EV as a confirmed cut, without writing the WoLF state.
     return ExposureDecision(protected_frame ? target : step.filtered_ev, protected_frame);
 }
@@ -2625,7 +2621,6 @@ ExposureFilterStep reset_auto_exposure(float target) {
     // starts a new decision, including a seek back to the beginning.
     invalidate_exposure_protection();
     exposure_previous_target = target;
-    exposure_target_valid = 1u;
     return ExposureFilterStep(target, target, false);
 }
 
