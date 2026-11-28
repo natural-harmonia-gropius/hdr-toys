@@ -496,7 +496,7 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!COMPUTE 16 16 16 16
 //!DESC metering (spatial stabilization, blur)
 
-// One workgroup produces a 16x16 tile, including both separable directions.
+// The 512x288 analysis map fills exactly 32x18 workgroups of 16x16 texels.
 // Clamp the source halo before filtering and keep the horizontal intermediate
 // in shared FP32 memory, avoiding a second dispatch and intermediate texture.
 // Sigma in analysis texels is 1.25^(level - 1), with radius ceil(3 * sigma).
@@ -577,7 +577,6 @@ void hook() {
     }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, ivec2(METERING_size)))) return;
     ivec2 local = ivec2(gl_LocalInvocationID.xy);
     int center = (local.y + radius) * 16 + local.x;
     imageStore(out_image, p, vec4(filter_vertical(center), 0.0, 1.0));
