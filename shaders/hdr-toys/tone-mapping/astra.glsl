@@ -1488,6 +1488,40 @@ void refine_average_with_matrix(uint tid) {
     publish_matrix_average(tid);
 }
 
+uvec4 sum_zone_range(uint begin, uint end, uint first_pair) {
+    uvec4 counts = uvec4(0u);
+    for (uint zone = begin; zone < end; ++zone) {
+        uint pair = zone * (METERING_HISTOGRAM_SIZE / 2u) + first_pair;
+        uint a = zone_bin_pairs[pair];
+        uint b = zone_bin_pairs[pair + 1u];
+        counts += uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
+    }
+    return counts;
+}
+
+uvec4 active_histogram_block(uvec4 full_counts, uint first_pair, uvec4 bounds) {
+    uint width = bounds.y - bounds.x;
+    uint height = bounds.w - bounds.z;
+    uint top = bounds.z * MATRIX_ZONE_COLUMNS;
+    uint bottom = bounds.w * MATRIX_ZONE_COLUMNS;
+    if (width * height > MATRIX_ZONE_COUNT / 2u) {
+        uvec4 excluded = sum_zone_range(0u, top, first_pair) +
+                         sum_zone_range(bottom, MATRIX_ZONE_COUNT, first_pair);
+        if (width < MATRIX_ZONE_COLUMNS) {
+            for (uint row = top; row < bottom; row += MATRIX_ZONE_COLUMNS) {
+                excluded += sum_zone_range(row, row + bounds.x, first_pair);
+                excluded += sum_zone_range(row + bounds.y, row + MATRIX_ZONE_COLUMNS, first_pair);
+            }
+        }
+        return full_counts - excluded;
+    }
+    uvec4 kept = uvec4(0u);
+    for (uint row = top; row < bottom; row += MATRIX_ZONE_COLUMNS) {
+        kept += sum_zone_range(row + bounds.x, row + bounds.y, first_pair);
+    }
+    return kept;
+}
+
 void reduce_metering_statistics() {
     uint tid = gl_LocalInvocationIndex;
     uint first = tid * METERING_BINS_PER_THREAD;
@@ -1499,15 +1533,7 @@ void reduce_metering_statistics() {
 
     // The accepted bounds select the histogram. The RGB peak stays full-frame.
     if (any(notEqual(matrix_active_bounds, uvec4(0u, 16u, 0u, 9u)))) {
-        counts = uvec4(0u);
-        for (uint y = matrix_active_bounds.z; y < matrix_active_bounds.w; y++) {
-            for (uint x = matrix_active_bounds.x; x < matrix_active_bounds.y; x++) {
-                uint pair = (y * MATRIX_ZONE_COLUMNS + x) * 512u + first / 2u;
-                uint a = zone_bin_pairs[pair];
-                uint b = zone_bin_pairs[pair + 1u];
-                counts += uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
-            }
-        }
+        counts = active_histogram_block(counts, first / 2u, matrix_active_bounds);
         reduce_histogram_average(tid, first, counts);
     }
     publish_histogram_statistics(tid, first, counts);
