@@ -1306,15 +1306,20 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
 
 void reduce_matrix_partials(uint tid, vec2 partial) {
     matrix_partial[tid] = partial;
-    barrier();
 
     for (uint size = METERING_REDUCTION_SIZE >> 1u;
-         size > 0u;
+         size >= 4u;
          size >>= 1u) {
+        barrier();
         if (tid < size) {
             matrix_partial[tid] += matrix_partial[tid + size];
         }
-        barrier();
+    }
+    barrier();
+    // Finish the same reduction tree in the thread that publishes the result.
+    if (tid == 0u) {
+        matrix_partial[0] = (matrix_partial[0] + matrix_partial[2]) +
+                            (matrix_partial[1] + matrix_partial[3]);
     }
 }
 
