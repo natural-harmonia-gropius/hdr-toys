@@ -2542,9 +2542,17 @@ float output_response_weight;
 bool output_scene_cut;
 bool output_scene_current;
 float output_change_log_bayes;
-bool output_exposure_protected;
-float exposure_pre_step_ev;
-bool exposure_pre_step_valid;
+
+struct ExposureFilterStep {
+    float filtered_ev;
+    float previous_ev;
+    bool has_previous;
+};
+
+struct ExposureDecision {
+    float display_ev;
+    bool protected_frame;
+};
 
 void dsm_clear_response() {
     scene_new_probability = 0.0;
@@ -2572,7 +2580,6 @@ void prepare_output_temporal_response() {
     output_scene_cut = false;
     output_scene_current = false;
     output_change_log_bayes = 0.0;
-    output_exposure_protected = false;
     bool temporal = temporal_stable_duration > 0.0;
     bool measured = measured_metering_enabled();
     if (!measured && preview_metering == 0u) {
@@ -2601,27 +2608,26 @@ void prepare_output_temporal_response() {
         ? scene_change_log_bayes : 0.0;
 }
 
-float protect_auto_exposure(float filtered, float target, bool automatic) {
-    output_exposure_protected = false;
+ExposureDecision protect_auto_exposure(ExposureFilterStep step, float target, bool automatic) {
     if (!automatic || !finite_float(target) || !finite_float(PTS)) {
         invalidate_exposure_protection();
-        return filtered;
+        return ExposureDecision(step.filtered_ev, false);
     }
     uint pts_bits = floatBitsToUint(PTS);
     // A repeated PTS must consume the same decision. The pre-step state is
     // gone after the first dispatch updated the filter, so latch the result.
     if (exposure_protection_valid > 0u && exposure_protection_pts == pts_bits) {
-        output_exposure_protected = exposure_protection_state > 0u;
-        return output_exposure_protected ? clamp(target, -64.0, 64.0) : filtered;
+        bool protected_frame = exposure_protection_state > 0u;
+        float display_ev = protected_frame ? clamp(target, -64.0, 64.0) : step.filtered_ev;
+        return ExposureDecision(display_ev, protected_frame);
     }
     target = clamp(target, -64.0, 64.0);
     // Compare the target with the exposure the filter held before this
     // frame's WoLF update. The post-step value depends on the residual-
     // dependent gain and on the cut direction, so it under-reports a jump
     // whose ordinary step already closed half of the gap.
-    float residual = exposure_pre_step_valid
-        ? abs(exposure_pre_step_ev - target)
-        : abs(filtered - target);
+    float previous_ev = step.has_previous ? step.previous_ev : step.filtered_ev;
+    float residual = abs(previous_ev - target);
     // Starting protection requires an EV target step or no previous target.
     // Filter lag alone is insufficient.
     bool target_step = exposure_target_valid == 0u ||
@@ -2635,20 +2641,20 @@ float protect_auto_exposure(float filtered, float target, bool automatic) {
     // frame limit. Display the current target, including a return from a flash.
     bool hold = !output_scene_cut &&
                 output_scene_current &&
-                exposure_pre_step_valid &&
+                step.has_previous &&
                 exposure_protection_run > 0u &&
                 exposure_protection_run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
                 residual >= EXPOSURE_PROTECTION_HOLD_EV;
-    output_exposure_protected = base || hold;
-    exposure_protection_run = output_exposure_protected
+    bool protected_frame = base || hold;
+    exposure_protection_run = protected_frame
         ? exposure_protection_run + 1u : 0u;
     exposure_protection_pts = pts_bits;
     exposure_protection_valid = 1u;
-    exposure_protection_state = output_exposure_protected ? 1u : 0u;
+    exposure_protection_state = protected_frame ? 1u : 0u;
     exposure_previous_target = target;
     exposure_target_valid = 1u;
     // Use the same EV as a confirmed cut, without writing the WoLF state.
-    return output_exposure_protected ? target : filtered;
+    return ExposureDecision(protected_frame ? target : step.filtered_ev, protected_frame);
 }
 
 float output_temporal_time_scale(float normal_scale, float response_scale) {
@@ -2665,7 +2671,7 @@ float ramp_alpha(float delta_time, float time_scale) {
     return 1.0 - exp(-delta_time / time_constant);
 }
 
-float reset_auto_exposure(float target) {
+ExposureFilterStep reset_auto_exposure(float target) {
     exposure_temporal_ev = target;
     exposure_temporal_variance = 1.0;
     exposure_temporal_pts = floatBitsToUint(PTS);
@@ -2675,7 +2681,7 @@ float reset_auto_exposure(float target) {
     invalidate_exposure_protection();
     exposure_previous_target = target;
     exposure_target_valid = 1u;
-    return target;
+    return ExposureFilterStep(target, target, false);
 }
 
 // Continuous-time adaptation of WoLF's IMQ observation weighting:
@@ -2715,10 +2721,9 @@ float update_exposure_wolf_gain(float delta_time, float time_scale, float residu
     return clamp(gain, 0.0, 1.0);
 }
 
-float stabilize_auto_exposure(float target, bool automatic) {
+ExposureFilterStep stabilize_auto_exposure(float target, bool automatic) {
     // Clamp EV to the declared range; use neutral EV for a non-finite target.
     target = finite_float(target) ? clamp(target, -64.0, 64.0) : 0.0;
-    exposure_pre_step_valid = false;
     // Discard non-finite exposure history or timestamps.
     if (exposure_temporal_valid > 0u &&
         (!finite_float(exposure_temporal_ev) ||
@@ -2729,7 +2734,7 @@ float stabilize_auto_exposure(float target, bool automatic) {
     if (!finite_float(PTS)) {
         // Bypass smoothing on invalid PTS. The next finite PTS sets a new baseline.
         exposure_temporal_valid = 0u;
-        return target;
+        return ExposureFilterStep(target, target, false);
     }
 
     if (!automatic || temporal_stable_duration <= 0.0) {
@@ -2744,9 +2749,7 @@ float stabilize_auto_exposure(float target, bool automatic) {
 
     float delta_time = PTS - uintBitsToFloat(exposure_temporal_pts);
     if (abs(delta_time) <= EXPOSURE_PTS_EPSILON) {
-        exposure_pre_step_ev = exposure_temporal_ev;
-        exposure_pre_step_valid = true;
-        return exposure_temporal_ev;
+        return ExposureFilterStep(exposure_temporal_ev, exposure_temporal_ev, true);
     }
 
     if (delta_time < 0.0 || delta_time > temporal_stable_duration ||
@@ -2760,14 +2763,13 @@ float stabilize_auto_exposure(float target, bool automatic) {
     time_scale = output_temporal_time_scale(
         time_scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE
     );
-    exposure_pre_step_ev = exposure_temporal_ev;
-    exposure_pre_step_valid = true;
+    float previous_ev = exposure_temporal_ev;
     float alpha = update_exposure_wolf_gain(
         delta_time, time_scale, target - exposure_temporal_ev
     );
     exposure_temporal_ev = mix(exposure_temporal_ev, target, alpha);
     exposure_temporal_pts = floatBitsToUint(PTS);
-    return exposure_temporal_ev;
+    return ExposureFilterStep(exposure_temporal_ev, previous_ev, true);
 }
 
 void record_curve_temporal_pts() {
@@ -2775,7 +2777,7 @@ void record_curve_temporal_pts() {
     curve_temporal_valid = 1u;
 }
 
-void prepare_curve_temporal() {
+void prepare_curve_temporal(bool exposure_protected) {
     curve_temporal_reset = 1u;
     curve_temporal_bypass = 0u;
 
@@ -2791,7 +2793,7 @@ void prepare_curve_temporal() {
         return;
     }
 
-    if (output_exposure_protected) {
+    if (exposure_protected) {
         // Render the protected frame with its own curve. Keep both the old
         // LUT history and its timestamp for a flash return or a confirmed cut.
         curve_temporal_bypass = 1u;
@@ -2886,17 +2888,13 @@ void update_metering_metadata() {
     publish_input_metering_metadata(metrics);
     float target_ev = resolve_exposure(metrics);
     bool automatic = automatic_exposure_enabled(metrics);
-    float filtered_ev = stabilize_auto_exposure(target_ev, automatic);
-    float protected_ev = protect_auto_exposure(
-        filtered_ev,
-        target_ev,
-        automatic
-    );
-    prepare_curve_temporal();
+    ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic);
+    ExposureDecision exposure = protect_auto_exposure(step, target_ev, automatic);
+    prepare_curve_temporal(exposure.protected_frame);
     // Apply manual EV compensation after smoothing so it stays immediate and
     // does not enter automatic-exposure history. Bound the combined exposure.
     exposure_ev = clamp(
-        protected_ev + exposure_value_offset,
+        exposure.display_ev + exposure_value_offset,
         -64.0,
         64.0
     );
