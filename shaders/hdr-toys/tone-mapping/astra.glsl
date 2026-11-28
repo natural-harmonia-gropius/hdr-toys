@@ -502,21 +502,41 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 // Sigma in analysis texels is 1.25^(level - 1), with radius ceil(3 * sigma).
 // Normalize the truncated Gaussian so the center tap plus twice the sum
 // of the remaining taps equals one in each direction.
-// DEFINE specializes the array extents and removes inactive kernel branches.
-// Keep filter_horizontal and filter_vertical coefficients synchronized.
+// Both directions use the kernel selected at compile time.
 
 #if spatial_stable_level <= 1
 const int radius = 3;
+const float weights[radius + 1] = float[](
+    0.39905027965245493, 0.24203622937611435, 0.054005582622414498,
+    0.0044330481752437459
+);
 #elif spatial_stable_level == 2
 const int radius = 4;
+const float weights[radius + 1] = float[](
+    0.31922423439085301, 0.2318043704135041, 0.088756244369270459,
+    0.017919576688438448, 0.0019076913333604809
+);
 #elif spatial_stable_level == 3
 const int radius = 5;
+const float weights[radius + 1] = float[](
+    0.25541096969073107, 0.20811147917447398, 0.11258110482738368,
+    0.040434116389630952, 0.0096414729606384107, 0.0015263418025074776
+);
 #elif spatial_stable_level == 4
 const int radius = 6;
+const float weights[radius + 1] = float[](
+    0.20441532859407782, 0.17930384925879744, 0.12100911201124059,
+    0.062834598207420683, 0.025103363688158426, 0.0077164456396147515,
+    0.001824966897729268
+);
 #else
 const int radius = 8;
+const float weights[radius + 1] = float[](
+    0.16348116029814891, 0.15032681281591539, 0.11688066256203568,
+    0.076839823134770308, 0.042713732645968346, 0.020076415263730153,
+    0.0079788865860050892, 0.0026812412389485853, 0.00076184560355203445
+);
 #endif
-
 
 const int tile_width = 16 + 2 * radius;
 shared vec2 tile[tile_width * tile_width];
@@ -524,137 +544,21 @@ shared vec2 horizontal_tile[16 * tile_width];
 
 vec2 filter_horizontal(int center) {
     const int stride = 1;
-#if spatial_stable_level <= 1
-    vec2 sum = tile[center] * 0.39905027965245493;
-    sum += (tile[center - 1 * stride] +
-            tile[center + 1 * stride]) * 0.24203622937611435;
-    sum += (tile[center - 2 * stride] +
-            tile[center + 2 * stride]) * 0.054005582622414498;
-    sum += (tile[center - 3 * stride] +
-            tile[center + 3 * stride]) * 0.0044330481752437459;
-#elif spatial_stable_level == 2
-    vec2 sum = tile[center] * 0.31922423439085301;
-    sum += (tile[center - 1 * stride] +
-            tile[center + 1 * stride]) * 0.2318043704135041;
-    sum += (tile[center - 2 * stride] +
-            tile[center + 2 * stride]) * 0.088756244369270459;
-    sum += (tile[center - 3 * stride] +
-            tile[center + 3 * stride]) * 0.017919576688438448;
-    sum += (tile[center - 4 * stride] +
-            tile[center + 4 * stride]) * 0.0019076913333604809;
-#elif spatial_stable_level == 3
-    vec2 sum = tile[center] * 0.25541096969073107;
-    sum += (tile[center - 1 * stride] +
-            tile[center + 1 * stride]) * 0.20811147917447398;
-    sum += (tile[center - 2 * stride] +
-            tile[center + 2 * stride]) * 0.11258110482738368;
-    sum += (tile[center - 3 * stride] +
-            tile[center + 3 * stride]) * 0.040434116389630952;
-    sum += (tile[center - 4 * stride] +
-            tile[center + 4 * stride]) * 0.0096414729606384107;
-    sum += (tile[center - 5 * stride] +
-            tile[center + 5 * stride]) * 0.0015263418025074776;
-#elif spatial_stable_level == 4
-    vec2 sum = tile[center] * 0.20441532859407782;
-    sum += (tile[center - 1 * stride] +
-            tile[center + 1 * stride]) * 0.17930384925879744;
-    sum += (tile[center - 2 * stride] +
-            tile[center + 2 * stride]) * 0.12100911201124059;
-    sum += (tile[center - 3 * stride] +
-            tile[center + 3 * stride]) * 0.062834598207420683;
-    sum += (tile[center - 4 * stride] +
-            tile[center + 4 * stride]) * 0.025103363688158426;
-    sum += (tile[center - 5 * stride] +
-            tile[center + 5 * stride]) * 0.0077164456396147515;
-    sum += (tile[center - 6 * stride] +
-            tile[center + 6 * stride]) * 0.001824966897729268;
-#else
-    vec2 sum = tile[center] * 0.16348116029814891;
-    sum += (tile[center - 1 * stride] +
-            tile[center + 1 * stride]) * 0.15032681281591539;
-    sum += (tile[center - 2 * stride] +
-            tile[center + 2 * stride]) * 0.11688066256203568;
-    sum += (tile[center - 3 * stride] +
-            tile[center + 3 * stride]) * 0.076839823134770308;
-    sum += (tile[center - 4 * stride] +
-            tile[center + 4 * stride]) * 0.042713732645968346;
-    sum += (tile[center - 5 * stride] +
-            tile[center + 5 * stride]) * 0.020076415263730153;
-    sum += (tile[center - 6 * stride] +
-            tile[center + 6 * stride]) * 0.0079788865860050892;
-    sum += (tile[center - 7 * stride] +
-            tile[center + 7 * stride]) * 0.0026812412389485853;
-    sum += (tile[center - 8 * stride] +
-            tile[center + 8 * stride]) * 0.00076184560355203445;
-#endif
+    vec2 sum = tile[center] * weights[0];
+    for (int tap = 1; tap <= radius; ++tap) {
+        sum += (tile[center - tap * stride] +
+                tile[center + tap * stride]) * weights[tap];
+    }
     return sum;
 }
 
 vec2 filter_vertical(int center) {
     const int stride = 16;
-#if spatial_stable_level <= 1
-    vec2 sum = horizontal_tile[center] * 0.39905027965245493;
-    sum += (horizontal_tile[center - 1 * stride] +
-            horizontal_tile[center + 1 * stride]) * 0.24203622937611435;
-    sum += (horizontal_tile[center - 2 * stride] +
-            horizontal_tile[center + 2 * stride]) * 0.054005582622414498;
-    sum += (horizontal_tile[center - 3 * stride] +
-            horizontal_tile[center + 3 * stride]) * 0.0044330481752437459;
-#elif spatial_stable_level == 2
-    vec2 sum = horizontal_tile[center] * 0.31922423439085301;
-    sum += (horizontal_tile[center - 1 * stride] +
-            horizontal_tile[center + 1 * stride]) * 0.2318043704135041;
-    sum += (horizontal_tile[center - 2 * stride] +
-            horizontal_tile[center + 2 * stride]) * 0.088756244369270459;
-    sum += (horizontal_tile[center - 3 * stride] +
-            horizontal_tile[center + 3 * stride]) * 0.017919576688438448;
-    sum += (horizontal_tile[center - 4 * stride] +
-            horizontal_tile[center + 4 * stride]) * 0.0019076913333604809;
-#elif spatial_stable_level == 3
-    vec2 sum = horizontal_tile[center] * 0.25541096969073107;
-    sum += (horizontal_tile[center - 1 * stride] +
-            horizontal_tile[center + 1 * stride]) * 0.20811147917447398;
-    sum += (horizontal_tile[center - 2 * stride] +
-            horizontal_tile[center + 2 * stride]) * 0.11258110482738368;
-    sum += (horizontal_tile[center - 3 * stride] +
-            horizontal_tile[center + 3 * stride]) * 0.040434116389630952;
-    sum += (horizontal_tile[center - 4 * stride] +
-            horizontal_tile[center + 4 * stride]) * 0.0096414729606384107;
-    sum += (horizontal_tile[center - 5 * stride] +
-            horizontal_tile[center + 5 * stride]) * 0.0015263418025074776;
-#elif spatial_stable_level == 4
-    vec2 sum = horizontal_tile[center] * 0.20441532859407782;
-    sum += (horizontal_tile[center - 1 * stride] +
-            horizontal_tile[center + 1 * stride]) * 0.17930384925879744;
-    sum += (horizontal_tile[center - 2 * stride] +
-            horizontal_tile[center + 2 * stride]) * 0.12100911201124059;
-    sum += (horizontal_tile[center - 3 * stride] +
-            horizontal_tile[center + 3 * stride]) * 0.062834598207420683;
-    sum += (horizontal_tile[center - 4 * stride] +
-            horizontal_tile[center + 4 * stride]) * 0.025103363688158426;
-    sum += (horizontal_tile[center - 5 * stride] +
-            horizontal_tile[center + 5 * stride]) * 0.0077164456396147515;
-    sum += (horizontal_tile[center - 6 * stride] +
-            horizontal_tile[center + 6 * stride]) * 0.001824966897729268;
-#else
-    vec2 sum = horizontal_tile[center] * 0.16348116029814891;
-    sum += (horizontal_tile[center - 1 * stride] +
-            horizontal_tile[center + 1 * stride]) * 0.15032681281591539;
-    sum += (horizontal_tile[center - 2 * stride] +
-            horizontal_tile[center + 2 * stride]) * 0.11688066256203568;
-    sum += (horizontal_tile[center - 3 * stride] +
-            horizontal_tile[center + 3 * stride]) * 0.076839823134770308;
-    sum += (horizontal_tile[center - 4 * stride] +
-            horizontal_tile[center + 4 * stride]) * 0.042713732645968346;
-    sum += (horizontal_tile[center - 5 * stride] +
-            horizontal_tile[center + 5 * stride]) * 0.020076415263730153;
-    sum += (horizontal_tile[center - 6 * stride] +
-            horizontal_tile[center + 6 * stride]) * 0.0079788865860050892;
-    sum += (horizontal_tile[center - 7 * stride] +
-            horizontal_tile[center + 7 * stride]) * 0.0026812412389485853;
-    sum += (horizontal_tile[center - 8 * stride] +
-            horizontal_tile[center + 8 * stride]) * 0.00076184560355203445;
-#endif
+    vec2 sum = horizontal_tile[center] * weights[0];
+    for (int tap = 1; tap <= radius; ++tap) {
+        sum += (horizontal_tile[center - tap * stride] +
+                horizontal_tile[center + tap * stride]) * weights[tap];
+    }
     return sum;
 }
 
