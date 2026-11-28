@@ -3409,8 +3409,7 @@ const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
 float encode_signed_coordinate(float value, float limit) {
     float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float encoded_magnitude = abs(value) / (abs(value) + AB_RATIO_SCALE);
-    float signed_magnitude = sign(value) * encoded_magnitude / maximum_magnitude;
+    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
@@ -4044,8 +4043,7 @@ vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
 // precision around zero where most a/b values are concentrated.
 float encode_signed_coordinate(float value, float limit) {
     float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float encoded_magnitude = abs(value) / (abs(value) + AB_RATIO_SCALE);
-    float signed_magnitude = sign(value) * encoded_magnitude / maximum_magnitude;
+    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
