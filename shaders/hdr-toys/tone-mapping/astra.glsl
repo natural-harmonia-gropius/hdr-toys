@@ -953,6 +953,7 @@ shared float histogram_average;
 
 shared vec2 matrix_partial[METERING_REDUCTION_SIZE];
 shared uvec4 matrix_active_bounds;
+shared uvec2 matrix_candidate_horizontal;
 shared uint matrix_border_columns[MATRIX_ZONE_COLUMNS];
 shared float matrix_border_rows[MATRIX_ZONE_ROWS];
 
@@ -1076,8 +1077,7 @@ uvec2 matrix_horizontal_bounds() {
     return uvec2(left, right);
 }
 
-uvec4 detect_matrix_active_region() {
-    uvec2 horizontal = matrix_horizontal_bounds();
+uvec4 detect_matrix_active_region(uvec2 horizontal) {
     uint left = horizontal.x;
     uint right = horizontal.y;
     uint top = 0u;
@@ -1184,9 +1184,11 @@ void prepare_matrix_active_region(uint tid) {
     barrier();
 
     if (tid < MATRIX_ZONE_ROWS) {
-        // Rows depend on the detected horizontal crop. Repeating this
-        // small scan in nine lanes avoids another scalar handoff/barrier.
+        // Row threads scan in parallel. Save their bounds for the final region test.
         uvec2 horizontal = matrix_horizontal_bounds();
+        if (tid == 0u) {
+            matrix_candidate_horizontal = horizontal;
+        }
         uint count = 0u;
         uint width = horizontal.y > horizontal.x
             ? horizontal.y - horizontal.x : 0u;
@@ -1200,7 +1202,7 @@ void prepare_matrix_active_region(uint tid) {
     barrier();
 
     if (tid == 0u) {
-        update_active_region(detect_matrix_active_region());
+        update_active_region(detect_matrix_active_region(matrix_candidate_horizontal));
     }
     barrier();
 }
