@@ -636,14 +636,9 @@ uint to_histogram_bin(float x) {
     return min(to_uint(x) >> 2u, 1023u);
 }
 
-// Clamp integer coordinates explicitly; texelFetch bypasses sampler addressing.
-// The caller computes the upper bound once for each sampled quad.
-vec2 fetch_metering(ivec2 position, ivec2 last) {
-    return (METERING_mul * texelFetch(
-        METERING_raw,
-        clamp(position, ivec2(0), last),
-        0
-    )).xy;
+// Each lane reads a complete 2x2 quad from the fixed 512x288 map.
+vec2 fetch_metering(ivec2 position) {
+    return (METERING_mul * texelFetch(METERING_raw, position, 0)).xy;
 }
 
 void fetch_metering_quad(
@@ -651,11 +646,10 @@ void fetch_metering_quad(
     out vec4 intensities,
     out vec4 maxima
 ) {
-    ivec2 last = ivec2(METERING_size) - 1;
-    vec2 sample0 = fetch_metering(position, last);
-    vec2 sample1 = fetch_metering(position + ivec2(1, 0), last);
-    vec2 sample2 = fetch_metering(position + ivec2(0, 1), last);
-    vec2 sample3 = fetch_metering(position + ivec2(1, 1), last);
+    vec2 sample0 = fetch_metering(position);
+    vec2 sample1 = fetch_metering(position + ivec2(1, 0));
+    vec2 sample2 = fetch_metering(position + ivec2(0, 1));
+    vec2 sample3 = fetch_metering(position + ivec2(1, 1));
     intensities = vec4(sample0.x, sample1.x, sample2.x, sample3.x);
     maxima = vec4(sample0.y, sample1.y, sample2.y, sample3.y);
 }
@@ -879,8 +873,7 @@ void publish_matrix_zone(uint tid, uint zone_index) {
 
 void hook() {
     uint tid = gl_LocalInvocationIndex;
-    ivec2 position = ivec2(gl_WorkGroupID.xy) * 32 +
-                     ivec2(gl_LocalInvocationID.xy) * 2;
+    ivec2 position = ivec2(gl_GlobalInvocationID.xy) * 2;
     vec4 intensities;
     vec4 maxima;
     fetch_metering_quad(position, intensities, maxima);
