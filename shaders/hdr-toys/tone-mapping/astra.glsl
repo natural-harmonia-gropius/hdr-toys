@@ -633,7 +633,7 @@ uint to_uint(float x) {
 }
 
 uint to_histogram_bin(float x) {
-    return min(to_uint(x) >> 2u, 1023u);
+    return to_uint(x) >> 2u;
 }
 
 // Each lane reads a complete 2x2 quad from the fixed 512x288 map.
