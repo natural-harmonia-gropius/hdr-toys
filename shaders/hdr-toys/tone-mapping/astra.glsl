@@ -122,6 +122,12 @@
 //!MAXIMUM  1.0
 0.0
 
+//!PARAM detail_recovery
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
 //!PARAM hk_effect_compensate_scaling
 //!TYPE float
 //!MINIMUM 0.0
@@ -2086,11 +2092,14 @@ void hook() {
 //!BIND EXPOSURE_TEMPORAL
 //!BIND CURVE_TEMPORAL
 //!BIND METADATA
-//!SAVE EMPTY
+//!SAVE DETAIL
 //!WIDTH 1
 //!HEIGHT 1
 //!COMPUTE 1 1
 //!DESC metering (metadata)
+
+// This unconditional pass only writes buffers. Its existing 1x1 target keeps
+// DETAIL bindable. Only the enabled guide replaces it with sampled data.
 
 // Metadata owns curve_temporal_pts/valid and publishes the policy for the LUT
 // pass. Reset replaces history, bypass displays the target while preserving
@@ -3915,6 +3924,94 @@ void hook() {
 //!HOOK OUTPUT
 //!BIND HOOKED
 //!BIND LUTS
+//!BIND METADATA
+//!SAVE DETAIL
+//!COMPONENTS 2
+//!WIDTH OUTPUT.w OUTPUT.w 2 % + 2 /
+//!HEIGHT OUTPUT.h OUTPUT.h 2 % + 2 /
+//!WHEN detail_recovery 0 >
+//!COMPUTE 16 16
+//!DESC tone mapping (astra, highlight detail guide)
+
+// RG stores lightness and its signed detail band in Jhk.
+// The guide samples exposed, half-resolution linear RGB. Its Jhk comes from
+// the same forward atlas as the full-resolution pixel. Two bilinear reads
+// interpolate R and B within adjacent G slices. Only the guide uses this
+// approximation; the final color transform uses tetrahedral interpolation.
+float guide_lightness(ivec2 pixel) {
+    vec3 rgb = HOOKED_tex(HOOKED_map(pixel)).rgb * exposure_scale;
+    rgb = vec3(rgb.r > 0.0 ? min(rgb.r, 10000.0) : 0.0,
+               rgb.g > 0.0 ? min(rgb.g, 10000.0) : 0.0,
+               rgb.b > 0.0 ? min(rgb.b, 10000.0) : 0.0);
+    float peak = max(max(rgb.r, rgb.g), rgb.b);
+    rgb *= min(reference_white / 10000.0, 1.0 / max(peak, 1e-6));
+    vec3 t = pow(rgb, vec3(2610.0 / 16384.0));
+    vec3 p = 64.0 * pow((3424.0 / 4096.0 + (2413.0 / 128.0) * t) /
+                        (1.0 + (2392.0 / 128.0) * t), vec3(2523.0 / 32.0));
+    float g = min(floor(p.g), 63.0);
+    vec2 uv = (vec2(p.r + 65.0 * g, p.b) + 0.5) / LUTS_size;
+    float j0 = textureLod(LUTS_raw, uv, 0.0).x;
+    float j1 = textureLod(LUTS_raw, uv + vec2(65.0 / LUTS_size.x, 0.0), 0.0).x;
+    return LUTS_mul * mix(j0, j1, p.g - g);
+}
+
+const int DETAIL_RADIUS = 9;
+const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
+shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
+
+// Accumulate curvature from opposite sides. A straight ramp cancels, a
+// flat-sided step has zero support, and a broad peak has support on both
+// sides. The compact range kernel excludes neighbors across strong edges.
+void add_detail_pair(int i, int offset, float spatial, float inv_range,
+                     inout float band, inout float total) {
+    float a = guide_tile[i] - guide_tile[i - offset];
+    float b = guide_tile[i] - guide_tile[i + offset];
+    float distance = max(abs(a), abs(b)) * inv_range;
+    float range = max(1.0 - distance * distance, 0.0);
+    float weight = spatial * range * range;
+    float support = min(abs(a), abs(b)) / max(0.5 * (abs(a) + abs(b)), 1e-7);
+    band += weight * support * (a + b);
+    total += 2.0 * weight;
+}
+
+void hook() {
+    ivec2 size = imageSize(out_image);
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
+    for (int i = int(gl_LocalInvocationIndex); i < DETAIL_TILE * DETAIL_TILE; i += 256) {
+        ivec2 p = origin + ivec2(i % DETAIL_TILE, i / DETAIL_TILE);
+        guide_tile[i] = guide_lightness(clamp(p, ivec2(0), size - 1));
+    }
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+
+    ivec2 local = ivec2(gl_LocalInvocationID.xy) + DETAIL_RADIUS;
+    int i = local.y * DETAIL_TILE + local.x;
+    float j = guide_tile[i];
+    float inv_range = 1.0 / max(0.12 * (output_max_j + j), 1e-5);
+    // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
+    const float kernel[DETAIL_RADIUS + 1] = float[](
+        1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
+        0.706648, 0.606531, 0.506336, 0.411112, 0.324652
+    );
+    float band = 0.0;
+    float total = 1.0;
+    for (int x = 1; x <= DETAIL_RADIUS; x++) {
+        add_detail_pair(i, x, kernel[x], inv_range, band, total);
+    }
+    for (int y = 1; y <= DETAIL_RADIUS; y++) {
+        for (int x = -DETAIL_RADIUS; x <= DETAIL_RADIUS; x++) {
+            add_detail_pair(i, y * DETAIL_TILE + x, kernel[y] * kernel[abs(x)],
+                            inv_range, band, total);
+        }
+    }
+    imageStore(out_image, p, vec4(j, band / total, 0.0, 1.0));
+}
+
+//!HOOK OUTPUT
+//!BIND HOOKED
+//!BIND LUTS
+//!BIND DETAIL
 //!BIND CHROMA_BOUNDARY
 //!BIND METADATA
 //!BIND CURVE_TEMPORAL
@@ -4293,8 +4390,50 @@ vec2 chroma_correction(vec2 ab, float l1, float l2) {
     return chroma_correction_gamut(ab * contrast_gain * attenuation, l2);
 }
 
+float highlight_detail_weight(float j) {
+    if (detail_recovery <= 0.0) return 0.0;
+    float knee = mix(0.5 * output_max_j, output_max_j, highlight_weight);
+    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_j, 1e-5), j);
+    return detail_recovery * shoulder;
+}
+
+float sample_highlight_band(float j) {
+    // Joint bilinear upsampling. A thin feature without a matching guide
+    // sample gets proportionally less correction. Gather order is 01,11,10,00.
+    vec2 uv = DETAIL_pos;
+    vec2 f = fract(uv * DETAIL_size - 0.5);
+    vec4 spatial = vec4(1.0 - f.x, f.x, f.x, 1.0 - f.x) *
+                   vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
+    vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
+    vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
+    vec4 distance = (guide - j) / max(0.12 * (output_max_j + j), 1e-5);
+    vec4 range = max(1.0 - distance * distance, 0.0);
+    return dot(spatial * range * range, band);
+}
+
+float highlight_detail_correction(float detail, float mapped, float mapped_base, float weight) {
+    // Compare actual secants on the displayed curve in Jhk. Respect a
+    // deliberately softened midtone slope and fade out sub-texture variation.
+    float mapped_band = sign(detail) * (mapped - mapped_base);
+    float target = abs(detail) * min(exp2(contrast_bias), 1.0);
+    float lost = clamp(target - mapped_band, 0.0, target);
+    float floor_j = max(0.004 * output_max_j, 1e-6);
+    float signal = smoothstep(floor_j, 3.0 * floor_j, abs(detail));
+    float amount = weight * signal * lost;
+    // Fade both signs near a display endpoint. The curve can already
+    // overshoot nominal white; leave that part of the response untouched.
+    float room = max(min(output_max_j - mapped, mapped - output_min_j), 0.0);
+    return sign(detail) * amount * room / max(room + amount, 1e-8);
+}
+
 vec3 tone_mapping(vec3 lab) {
     float l2 = sample_tone_curve_lut(lab.x);
+    float weight = highlight_detail_weight(lab.x);
+    if (weight > 0.0) {
+        float detail = sample_highlight_band(lab.x);
+        float mapped_base = sample_tone_curve_lut(lab.x - detail);
+        l2 += highlight_detail_correction(detail, l2, mapped_base, weight);
+    }
     vec2 ab2 = chroma_correction(lab.yz, lab.x, l2);
     return vec3(l2, ab2);
 }
