@@ -4324,7 +4324,7 @@ vec2 chroma_correction_gamut(vec2 ab, float lightness) {
     return ab * (mapped_chroma / chroma);
 }
 
-vec3 ensure_valid_rgb(vec3 lab, vec3 rgb) {
+vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
     if (chroma_correction_is_valid(lab.yz, lab.x, rgb)) {
         return rgb;
     }
@@ -4424,7 +4424,7 @@ vec4 hook() {
     color.rgb = tone_mapping(color.rgb);
     vec3 lab = color.rgb;
     color.rgb = LAB_to_RGB(color.rgb);
-    color.rgb = ensure_valid_rgb(lab, color.rgb);
+    color.rgb = recover_gamut_rgb(lab, color.rgb);
     return color;
 }
 
