@@ -1647,6 +1647,29 @@ bool measured_metering_enabled() {
            (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
 }
 
+vec4 dsm_observation(uint role) {
+    // Recover the 10-bit histogram bins from their 12-bit PQ centers.
+    uint p50 = metered_median_i >> 2u;
+    uint p80 = metered_diffuse_white_i >> 2u;
+    // Normal output only uses matrix zones requested by the exposure policy.
+    bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
+                        metered_matrix_blend > 0.0 &&
+                        dsm_finite(metered_matrix_average) &&
+                        metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
+    vec4 observation = (vec4(
+        metered_histogram_average,
+        (float(p50) + 0.5) / 1024.0,
+        (float(p80) + 0.5) / 1024.0,
+        matrix_valid ? metered_matrix_average : 0.5
+    ) - 0.5) * 10.0;
+    // Impute a missing matrix average with the histogram average plus a
+    // calibrated offset in scaled feature units, before rotating all axes.
+    if (!matrix_valid) {
+        observation.w = observation.x + DSM_MATRIX_IMPUTATION_Z;
+    }
+    return DSM_PRIOR_ROTATION * observation;
+}
+
 void dsm_prepare() {
     dsm_operation = 0u;
     dsm_bad_history = 0u;
@@ -1675,24 +1698,7 @@ void dsm_prepare() {
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
         return;
     }
-    // Recover the 10-bit histogram bins from their 12-bit PQ centers.
-    uint p50 = metered_median_i >> 2u;
-    uint p80 = metered_diffuse_white_i >> 2u;
-    // Normal output only uses matrix zones requested by the exposure policy.
-    bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
-                        metered_matrix_blend > 0.0 &&
-                        dsm_finite(metered_matrix_average) &&
-                        metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
-    dsm_z = (vec4(metered_histogram_average,
-                  (float(p50) + 0.5) / 1024.0,
-                  (float(p80) + 0.5) / 1024.0,
-                  matrix_valid ? metered_matrix_average : 0.5) - 0.5) * 10.0;
-    // Impute a missing matrix average with the histogram average plus a
-    // calibrated offset in scaled feature units, before rotating all axes.
-    if (!matrix_valid) {
-        dsm_z.w = dsm_z.x + DSM_MATRIX_IMPUTATION_Z;
-    }
-    dsm_z = DSM_PRIOR_ROTATION * dsm_z;
+    dsm_z = dsm_observation(role);
     dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
         vec4(log(6.283185307179586 * DSM_OUTLIER_VARIANCE)) +
         dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
