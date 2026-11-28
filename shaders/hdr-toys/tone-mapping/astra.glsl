@@ -362,45 +362,49 @@ vec4 hook() {
 }
 
 //!HOOK OUTPUT
+//!BIND HOOKED
 //!BIND METERING
 //!SAVE METERING
 //!COMPONENTS 2
-//!WIDTH METERING.w 2 /
-//!HEIGHT METERING.h 2 /
-//!WHEN OUTPUT.w 1024 > OUTPUT.h 1024 > + OUTPUT.w 576 > OUTPUT.h 576 > * +
+//!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
+//!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
+//!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * +
 //!DESC metering (spatial stabilization, halve 1)
 
-// Halve progressively to reduce aliasing before the fixed-size analysis.
-// Test both dimensions so the thresholds also apply to portrait input.
+// Each axis halves only above twice its analysis size (1024x576 landscape).
+// For portrait output, shift each threshold by 1024 - 576 = 448 to swap them.
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
+//!BIND HOOKED
 //!BIND METERING
 //!SAVE METERING
 //!COMPONENTS 2
-//!WIDTH METERING.w 2 /
-//!HEIGHT METERING.h 2 /
-//!WHEN OUTPUT.w 2048 > OUTPUT.h 2048 > + OUTPUT.w 1152 > OUTPUT.h 1152 > * +
+//!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
+//!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
+//!WHEN HOOKED.w 2048 > HOOKED.h 2048 > + HOOKED.w 1152 > HOOKED.h 1152 > * +
 //!DESC metering (spatial stabilization, halve 2)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
+//!BIND HOOKED
 //!BIND METERING
 //!SAVE METERING
 //!COMPONENTS 2
-//!WIDTH METERING.w 2 /
-//!HEIGHT METERING.h 2 /
-//!WHEN OUTPUT.w 4096 > OUTPUT.h 4096 > + OUTPUT.w 2304 > OUTPUT.h 2304 > * +
+//!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
+//!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
+//!WHEN HOOKED.w 4096 > HOOKED.h 4096 > + HOOKED.w 2304 > HOOKED.h 2304 > * +
 //!DESC metering (spatial stabilization, halve 3)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
+//!BIND HOOKED
 //!BIND METERING
 //!SAVE METERING
 //!COMPONENTS 2
-//!WIDTH METERING.w 2 /
-//!HEIGHT METERING.h 2 /
-//!WHEN OUTPUT.w 8192 > OUTPUT.h 8192 > + OUTPUT.w 4608 > OUTPUT.h 4608 > * +
+//!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
+//!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
+//!WHEN HOOKED.w 8192 > HOOKED.h 8192 > + HOOKED.w 4608 > HOOKED.h 4608 > * +
 //!DESC metering (spatial stabilization, halve 4)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
