@@ -3348,7 +3348,7 @@ float evaluate_tone_curve(float x) {
 // Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
 // ratios. Row 194 stores 1024 neutral-curve samples at J = index / 1023.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
-// tone mapping, vectorscope and histogram passes in sync. Size the
+// tone mapping, detail guide, vectorscope and histogram passes in sync. Size the
 // CURVE_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
@@ -3914,26 +3914,38 @@ void hook() {
 //!COMPUTE 16 16
 //!DESC tone mapping (astra, highlight detail guide)
 
-// RG stores lightness and its signed detail band in Jhk.
-// The guide samples exposed, half-resolution linear RGB. Its Jhk comes from
-// the same forward atlas as the full-resolution pixel. Two bilinear reads
-// interpolate R and B within adjacent G slices. Only the guide uses this
-// approximation; the final color transform uses tetrahedral interpolation.
-float guide_lightness(ivec2 pixel) {
-    vec3 rgb = HOOKED_tex(HOOKED_map(pixel)).rgb * exposure_scale;
-    rgb = vec3(rgb.r > 0.0 ? min(rgb.r, 10000.0) : 0.0,
-               rgb.g > 0.0 ? min(rgb.g, 10000.0) : 0.0,
-               rgb.b > 0.0 ? min(rgb.b, 10000.0) : 0.0);
+const int FORWARD_LUT_SIZE = 65;
+const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
+const int RGB_TO_LAB_ROW = 0;
+
+// Map exposed, reference-white-relative RGB to normalized PQ LUT coordinates.
+vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
+    vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, 10000.0) : 0.0,
+                    exposed_rgb.g > 0.0 ? min(exposed_rgb.g, 10000.0) : 0.0,
+                    exposed_rgb.b > 0.0 ? min(exposed_rgb.b, 10000.0) : 0.0);
     float peak = max(max(rgb.r, rgb.g), rgb.b);
     rgb *= min(reference_white / 10000.0, 1.0 / max(peak, 1e-6));
     vec3 t = pow(rgb, vec3(2610.0 / 16384.0));
-    vec3 p = 64.0 * pow((3424.0 / 4096.0 + (2413.0 / 128.0) * t) /
-                        (1.0 + (2392.0 / 128.0) * t), vec3(2523.0 / 32.0));
-    float g = min(floor(p.g), 63.0);
-    vec2 uv = (vec2(p.r + 65.0 * g, p.b) + 0.5) / LUTS_size;
+    return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * t) /
+               (1.0 + (2392.0 / 128.0) * t), vec3(2523.0 / 32.0));
+}
+
+// The guide interpolates R and B in two adjacent G slices of the forward LUT.
+float sample_guide_jhk(vec3 coordinates) {
+    vec3 p = float(FORWARD_LUT_LAST) * coordinates;
+    float g = min(floor(p.g), float(FORWARD_LUT_LAST - 1));
+    vec2 texel = vec2(p.r + float(FORWARD_LUT_SIZE) * g, float(RGB_TO_LAB_ROW) + p.b);
+    vec2 uv = (texel + 0.5) / LUTS_size;
     float j0 = textureLod(LUTS_raw, uv, 0.0).x;
-    float j1 = textureLod(LUTS_raw, uv + vec2(65.0 / LUTS_size.x, 0.0), 0.0).x;
+    float slice_step = float(FORWARD_LUT_SIZE) / LUTS_size.x;
+    float j1 = textureLod(LUTS_raw, uv + vec2(slice_step, 0.0), 0.0).x;
     return LUTS_mul * mix(j0, j1, p.g - g);
+}
+
+// The half-resolution RG guide stores Jhk and its signed detail band.
+float guide_lightness(ivec2 pixel) {
+    vec3 exposed_rgb = HOOKED_tex(HOOKED_map(pixel)).rgb * exposure_scale;
+    return sample_guide_jhk(guide_rgb_to_lut_coordinates(exposed_rgb));
 }
 
 const int DETAIL_RADIUS = 9;
