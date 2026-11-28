@@ -762,7 +762,7 @@ float matrix_zone_retained_sum(
     uint sample_count,
     uint retained
 ) {
-    if (retained == 0u || sample_count == 0u) {
+    if (retained == 0u) {
         return 0.0;
     }
 
