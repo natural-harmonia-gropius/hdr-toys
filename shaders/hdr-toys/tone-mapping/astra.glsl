@@ -405,6 +405,7 @@ vec4 hook() { return METERING_tex(METERING_pos); }
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
+//!BIND HOOKED
 //!BIND METERING
 //!SAVE METERING
 //!COMPONENTS 2
@@ -448,10 +449,11 @@ vec3 metering_area_axis(float position, float scale, float size) {
 }
 
 vec2 sample_metering_downscaled() {
-    const vec2 target_size = vec2(512.0, 288.0);
-    bool portrait = METERING_size.y > METERING_size.x;
+    const vec2 analysis_size = vec2(512.0, 288.0);
+    // Texel pitch is the reciprocal of the original output size.
+    bool portrait = HOOKED_pt.x > HOOKED_pt.y;
     vec2 oriented_size = portrait ? METERING_size.yx : METERING_size;
-    vec2 scale = oriented_size / target_size;
+    vec2 scale = oriented_size / analysis_size;
 
     if (all(lessThanEqual(scale, vec2(1.0)))) {
         return sample_metering_oriented(METERING_pos, portrait);
