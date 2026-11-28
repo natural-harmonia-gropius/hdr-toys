@@ -195,7 +195,6 @@
 //!VAR uint metered_avg_i
 //!VAR uint metered_median_i
 //!VAR uint metered_diffuse_white_i
-//!VAR uint metered_histogram[1024]
 //!VAR uint metered_histogram_count
 //!VAR uint metered_scene_median_bin
 //!VAR uint metered_scene_diffuse_white_bin
@@ -210,8 +209,9 @@
 //!VAR uint metered_active_bounds
 //!STORAGE
 
-//!BUFFER ZONE_HISTOGRAMS
+//!BUFFER METERING_HISTOGRAMS
 //!VAR uint zone_bin_pairs[73728]
+//!VAR uint metered_histogram[1024]
 //!STORAGE
 
 //!BUFFER REGION_HISTORY
@@ -684,6 +684,7 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND METERING
+//!BIND METERING_HISTOGRAMS
 //!BIND METERED
 //!SAVE EMPTY
 //!WIDTH 1024
@@ -708,7 +709,7 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND METERING
-//!BIND ZONE_HISTOGRAMS
+//!BIND METERING_HISTOGRAMS
 //!BIND METERED
 //!SAVE EMPTY
 //!WIDTH METERING.w
@@ -1006,7 +1007,7 @@ void hook() {
 //!HOOK OUTPUT
 //!BIND METERING
 //!BIND HOOKED
-//!BIND ZONE_HISTOGRAMS
+//!BIND METERING_HISTOGRAMS
 //!BIND REGION_HISTORY
 //!BIND METERED
 //!SAVE EMPTY
