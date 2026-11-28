@@ -196,8 +196,6 @@
 //!VAR uint metered_median_i
 //!VAR uint metered_diffuse_white_i
 //!VAR uint metered_histogram_count
-//!VAR uint metered_scene_median_bin
-//!VAR uint metered_scene_diffuse_white_bin
 //!VAR float metered_zone_average[144]
 //!VAR float metered_zone_spread[144]
 //!VAR float metered_zone_preview_weight[144]
@@ -1580,9 +1578,6 @@ void reduce_histogram_statistics(
     if (tid == 0u) {
         uint global_retained = global_targets.y - global_targets.x;
         metered_histogram_count = global_total;
-        // DSM uses the same P50/P80 bins and encodes an empty histogram as zero.
-        metered_scene_median_bin = median_bin;
-        metered_scene_diffuse_white_bin = global_total > 0u ? diffuse_white_bin : 0u;
         histogram_average = average_partial[0] /
                             float(max(global_retained, 1u));
         metered_min_i = black_bin << 2u;
@@ -1766,8 +1761,9 @@ void dsm_prepare() {
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
         return;
     }
-    uint p50 = metered_scene_median_bin;
-    uint p80 = metered_scene_diffuse_white_bin;
+    // Recover the 10-bit histogram bins from their 12-bit PQ centers.
+    uint p50 = metered_median_i >> 2u;
+    uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
     bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
                         metered_matrix_blend > 0.0 &&
