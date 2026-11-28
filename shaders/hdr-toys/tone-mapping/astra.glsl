@@ -3255,24 +3255,21 @@ const float A_RATIO_LIMIT = 2.5;
 const float B_RATIO_LIMIT = 3.0;
 
 vec3 lut_coordinates_to_RGB(vec3 coordinates) {
-    vec3 absolute_rgb = pq_eotf(clamp(coordinates, 0.0, 1.0));
+    vec3 absolute_rgb = pq_eotf(coordinates);
     return absolute_rgb / max(reference_white, 1e-6);
 }
 
 float decode_signed_coordinate(float coordinate, float limit) {
     float qmax = limit / (limit + AB_RATIO_SCALE);
-    float signed_coordinate = 2.0 * clamp(coordinate, 0.0, 1.0) - 1.0;
+    float signed_coordinate = 2.0 * coordinate - 1.0;
+    // Atlas coordinates span [0, 1], so q <= qmax < 1.
     float q = abs(signed_coordinate) * qmax;
-    float value = AB_RATIO_SCALE * q / max(1.0 - q, 1e-6);
+    float value = AB_RATIO_SCALE * q / (1.0 - q);
     return sign(signed_coordinate) * value;
 }
 
 vec3 lut_coordinates_to_LAB(vec3 coordinates) {
-    float L = mix(
-        output_min_j,
-        output_reverse_max_jhk,
-        clamp(coordinates.x, 0.0, 1.0)
-    );
+    float L = mix(output_min_j, output_reverse_max_jhk, coordinates.x);
     float a_ratio = decode_signed_coordinate(coordinates.y, A_RATIO_LIMIT);
     float b_ratio = decode_signed_coordinate(coordinates.z, B_RATIO_LIMIT);
     return vec3(L, a_ratio * L, b_ratio * L);
