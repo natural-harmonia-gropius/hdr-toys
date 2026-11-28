@@ -1799,12 +1799,11 @@ void dsm_rank(uint index) {
     }
     // Each old hypothesis owns one unique rank; ties retain index order.
     // Slot zero always retains the new hypothesis, regardless of its weight.
+    float score = dsm_logits[index];
     uint rank = 1u;
     for (uint j = 0u; j < dsm_old_count; j++) {
-        if (dsm_logits[j] > dsm_logits[index] ||
-            (dsm_logits[j] == dsm_logits[index] && j < index)) {
-            rank++;
-        }
+        float other = dsm_logits[j];
+        rank += uint(j < index ? other >= score : other > score);
     }
     if (rank < DSM_CAPACITY) {
         dsm_selected[rank] = index;
