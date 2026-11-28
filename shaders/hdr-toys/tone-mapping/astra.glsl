@@ -278,17 +278,17 @@
 //!STORAGE
 
 //!BUFFER METADATA
-//!VAR float input_max_i
-//!VAR float input_min_i
-//!VAR float input_avg_i
-//!VAR float exposure_ev
 //!VAR float exposure_scale
-//!VAR float exposed_max_i
 //!VAR float input_max_j
 //!VAR float input_min_j
 //!VAR float output_max_j
 //!VAR float output_min_j
 //!VAR float output_reverse_max_jhk
+//!VAR float input_max_i
+//!VAR float input_min_i
+//!VAR float input_avg_i
+//!VAR float exposure_ev
+//!VAR float exposed_max_i
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
@@ -2846,7 +2846,6 @@ ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float s
 }
 
 void publish_curve_input_range(ExposedPQRange endpoints) {
-    exposed_max_i = endpoints.peak_rgb;
     // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
     // The input range includes the output black and white anchors.
     input_max_j = max(
@@ -2857,10 +2856,12 @@ void publish_curve_input_range(ExposedPQRange endpoints) {
     );
 }
 
-void publish_input_metering_metadata(MeteringMetrics metrics) {
+void publish_preview_metrics(MeteringMetrics metrics, float final_ev, float exposed_peak) {
     input_max_i = metrics.maximum;
     input_min_i = metrics.minimum;
     input_avg_i = metrics.average;
+    exposure_ev = final_ev;
+    exposed_max_i = exposed_peak;
 }
 
 // Give the reverse LUT extra Jhk range above neutral white. The margin is
@@ -2891,7 +2892,6 @@ void update_metering_metadata() {
     publish_output_lightness_range();
 
     MeteringMetrics metrics = resolve_metering_metrics();
-    publish_input_metering_metadata(metrics);
     float target_ev = resolve_exposure(metrics);
     bool automatic = automatic_exposure_enabled(metrics);
     ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
@@ -2899,16 +2899,19 @@ void update_metering_metadata() {
     prepare_curve_temporal(exposure.protected_frame, scene);
     // Apply manual EV compensation after smoothing so it stays immediate and
     // does not enter automatic-exposure history. Bound the combined exposure.
-    exposure_ev = clamp(
+    float final_ev = clamp(
         exposure.display_ev + exposure_value_offset,
         -64.0,
         64.0
     );
-    exposure_scale = exp2(exposure_ev);
+    exposure_scale = exp2(final_ev);
     ExposedPQRange endpoints = expose_curve_endpoints(
         metrics.minimum, metrics.max_rgb, exposure_scale
     );
     publish_curve_input_range(endpoints);
+    if (preview_metering > 0u) {
+        publish_preview_metrics(metrics, final_ev, endpoints.peak_rgb);
+    }
 }
 
 void hook() { update_metering_metadata(); }
