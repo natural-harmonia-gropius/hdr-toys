@@ -868,9 +868,9 @@ void publish_matrix_zone(uint tid, uint zone_index) {
         // storing the intermediate contributions can change rounding.
         float sum = 0.0;
         for (uint i = 0u; i < MATRIX_ZONE_HISTOGRAM_SIZE; i++) {
-            uint packed = zone_histogram[i];
+            uint packed_bin = zone_histogram[i];
             sum += matrix_zone_retained_sum(
-                packed, matrix_zone_bin_count(packed), zone_retained_count[i]
+                packed_bin, matrix_zone_bin_count(packed_bin), zone_retained_count[i]
             );
         }
         metered_zone_average[zone_index] = sum /
@@ -1172,10 +1172,10 @@ void update_active_region(uvec4 candidate) {
         region_since = PTS;
     }
     uint previous = region_accepted;
-    uint packed = pack_bounds(candidate);
-    bool candidate_changed = packed != region_candidate;
+    uint packed_bounds = pack_bounds(candidate);
+    bool candidate_changed = packed_bounds != region_candidate;
     if (candidate_changed) {
-        region_candidate = packed;
+        region_candidate = packed_bounds;
         region_since = PTS;
     }
     uvec4 old = unpack_bounds(previous);
@@ -1184,7 +1184,7 @@ void update_active_region(uvec4 candidate) {
     uvec4 expanded = uvec4(min(old.x, candidate.x), max(old.y, candidate.y),
                            min(old.z, candidate.z), max(old.w, candidate.w));
     region_accepted = finite_pts && PTS - region_since >= 0.25
-        ? packed : pack_bounds(expanded);
+        ? packed_bounds : pack_bounds(expanded);
     bool accepted_changed = region_accepted != previous;
     // DSM starts a new history on candidate transitions, including those
     // inside the crop holdoff where accepted bounds stay the same.
