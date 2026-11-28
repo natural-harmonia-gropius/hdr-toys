@@ -1883,15 +1883,14 @@ void hook() {
     uint tid = gl_LocalInvocationIndex;
     if (tid == 0u) {
         dsm_prepare();
+        if (dsm_operation != 0u) {
+            dsm_prepare_new_hypothesis();
+        }
     }
     barrier();
     if (dsm_operation == 0u) {
         return;
     }
-    if (tid == 0u) {
-        dsm_prepare_new_hypothesis();
-    }
-    barrier();
     if (dsm_operation == 2u) {
         dsm_candidate(tid);
     }
