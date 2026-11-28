@@ -914,7 +914,7 @@ const float METERING_CODE_SCALE = 4095.0;
 // Histogram statistics.
 const uint METERING_HISTOGRAM_SIZE = 1024u;
 const uint METERING_REDUCTION_SIZE = 256u;
-const uint METERING_BINS_PER_THREAD = 4u;
+const uint METERING_BINS_PER_THREAD = METERING_HISTOGRAM_SIZE / METERING_REDUCTION_SIZE;
 
 // P0.5 and P99.5 define the robust intensity range. Store each as the
 // outer 12-bit code of its bin, and use representative codes for P50 and
@@ -950,10 +950,6 @@ const uint METERING_ACTIVE_ROWS_MIN = 3u;
 shared uint histogram_scan[2][METERING_REDUCTION_SIZE];
 shared float average_partial[METERING_REDUCTION_SIZE];
 shared float histogram_average;
-shared uint black_bin;
-shared uint white_bin;
-shared uint median_bin;
-shared uint diffuse_white_bin;
 
 shared vec2 matrix_partial[METERING_REDUCTION_SIZE];
 shared uvec4 matrix_active_bounds;
@@ -1387,10 +1383,14 @@ uint percentile_target(uint sample_count, float percentile) {
     return max(uint(ceil(float(sample_count) * percentile)), 1u);
 }
 
-void locate_percentiles(uint tid, uint first, uvec4 counts) {
+void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
     uint cumulative_before = tid == 0u ? 0u : histogram_scan[0][tid - 1u];
     uint cumulative = histogram_scan[0][tid];
     uint total = histogram_scan[0][METERING_REDUCTION_SIZE - 1u];
+    if (tid == 0u) {
+        metered_histogram_count = total;
+    }
+    // Every accepted region has samples, so exactly one thread owns each rank.
     uint black_target = percentile_target(
         total,
         METERING_BLACK_PERCENTILE
@@ -1408,54 +1408,50 @@ void locate_percentiles(uint tid, uint first, uvec4 counts) {
         METERING_DIFFUSE_WHITE_PERCENTILE
     );
     if (cumulative_before < black_target && cumulative >= black_target) {
-        black_bin = find_percentile_bin(
+        uint index = find_percentile_bin(
             counts,
             first,
             cumulative_before,
             black_target
         );
+        metered_min_i = index << 2u;
     }
     if (cumulative_before < white_target && cumulative >= white_target) {
-        white_bin = find_percentile_bin(
+        uint index = find_percentile_bin(
             counts,
             first,
             cumulative_before,
             white_target
         );
+        metered_max_i = min((index << 2u) + 3u, uint(METERING_CODE_SCALE));
     }
     if (cumulative_before < median_target && cumulative >= median_target) {
-        median_bin = find_percentile_bin(
+        uint index = find_percentile_bin(
             counts,
             first,
             cumulative_before,
             median_target
         );
+        metered_median_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
     if (cumulative_before < diffuse_white_target &&
         cumulative >= diffuse_white_target) {
-        diffuse_white_bin = find_percentile_bin(
+        uint index = find_percentile_bin(
             counts,
             first,
             cumulative_before,
             diffuse_white_target
         );
+        metered_diffuse_white_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
 }
 
-void reduce_histogram_statistics(
+void reduce_histogram_average(
     uint tid,
     uint first,
     uvec4 counts
 ) {
-    if (tid == 0u) {
-        black_bin = 0u;
-        white_bin = METERING_HISTOGRAM_SIZE - 1u;
-        median_bin = 0u;
-        diffuse_white_bin = METERING_HISTOGRAM_SIZE - 1u;
-    }
-
     scan_histogram_blocks(tid, sum_histogram_block(counts));
-    locate_percentiles(tid, first, counts);
 
     uint global_total = histogram_scan[0][METERING_REDUCTION_SIZE - 1u];
     uvec2 global_targets = average_trim_targets(global_total);
@@ -1473,22 +1469,8 @@ void reduce_histogram_statistics(
 
     if (tid == 0u) {
         uint global_retained = global_targets.y - global_targets.x;
-        metered_histogram_count = global_total;
         histogram_average = average_partial[0] /
                             float(max(global_retained, 1u));
-        metered_min_i = black_bin << 2u;
-        metered_max_i = min(
-            (white_bin << 2u) + 3u,
-            uint(METERING_CODE_SCALE)
-        );
-        metered_median_i = min(
-            (median_bin << 2u) + 2u,
-            uint(METERING_CODE_SCALE)
-        );
-        metered_diffuse_white_i = min(
-            (diffuse_white_bin << 2u) + 2u,
-            uint(METERING_CODE_SCALE)
-        );
     }
     barrier();
 }
@@ -1511,11 +1493,11 @@ void reduce_metering_statistics() {
     uint first = tid * METERING_BINS_PER_THREAD;
     uvec4 counts = load_histogram_block(first);
 
-    reduce_histogram_statistics(tid, first, counts);
+    // Border detection needs the full-frame trimmed mean.
+    reduce_histogram_average(tid, first, counts);
     prepare_matrix_active_region(tid);
 
-    // Reuse the full-frame result when all zones are active. Otherwise sum
-    // the original per-zone bins, preserving the full filtered RGB peak.
+    // The accepted bounds select the histogram. The RGB peak stays full-frame.
     if (any(notEqual(matrix_active_bounds, uvec4(0u, 16u, 0u, 9u)))) {
         counts = uvec4(0u);
         for (uint y = matrix_active_bounds.z; y < matrix_active_bounds.w; y++) {
@@ -1526,8 +1508,9 @@ void reduce_metering_statistics() {
                 counts += uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
             }
         }
-        reduce_histogram_statistics(tid, first, counts);
+        reduce_histogram_average(tid, first, counts);
     }
+    publish_histogram_statistics(tid, first, counts);
     refine_average_with_matrix(tid);
 }
 
