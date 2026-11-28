@@ -1813,10 +1813,8 @@ void dsm_rank(uint index) {
 
 void dsm_select() {
     // Compare the old mixture's predictive evidence with the new hypothesis.
-    float old_largest = dsm_logits[0];
-    for (uint i = 1u; i < dsm_old_count; i++) {
-        old_largest = max(old_largest, dsm_logits[i]);
-    }
+    // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
+    float old_largest = dsm_logits[dsm_selected[1]];
     float old_total = 0.0;
     for (uint i = 0u; i < dsm_old_count; i++) {
         old_total += exp(dsm_logits[i] - old_largest);
