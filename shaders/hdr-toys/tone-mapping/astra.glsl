@@ -5066,7 +5066,7 @@ float cross_2d(vec2 a, vec2 b) {
     return a.x * b.y - a.y * b.x;
 }
 
-vec4 draw_skin_tone_reference(vec3 tint, vec2 plane, float pixel_size) {
+void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float dash) {
     vec2 hue_range = radians(BT2525_SKIN_HUE_RANGE);
     vec2 radius_range = BT2525_SKIN_SATURATION_RANGE *
                         BT2525_HLG_MAX_PRIMARY_CHROMA /
@@ -5076,9 +5076,7 @@ vec4 draw_skin_tone_reference(vec3 tint, vec2 plane, float pixel_size) {
     float radius = length(plane);
     float hue_inset = min(cross_2d(low_hue, plane), cross_2d(plane, high_hue));
     float radius_inset = min(radius - radius_range.x, radius_range.y - radius);
-    float fill = edge_coverage(-min(hue_inset, radius_inset) / pixel_size);
-    vec4 sector = mix(preview_plot_base(tint),
-                      vec4(max(tint, vec3(0.10, 0.04, 0.01)), 1.0), fill);
+    fill = edge_coverage(-min(hue_inset, radius_inset) / pixel_size);
 
     // Four pixels on, four off. Filter both the sides and the ends of each dash.
     float center_hue = 0.5 * (hue_range.x + hue_range.y);
@@ -5091,9 +5089,7 @@ vec4 draw_skin_tone_reference(vec3 tint, vec2 plane, float pixel_size) {
     float start = 8.0 * clamp(floor((along + 2.0) / 8.0), 0.0, last_dash);
     float end = min(start + 4.0, ray_length);
     float dash_edge = max(max(start - along, along - end), across - 0.5);
-    float dash = edge_coverage(dash_edge);
-
-    return preview_plot_color(sector, max(tint, PREVIEW_REFERENCE_COLOR), dash);
+    dash = edge_coverage(dash_edge);
 }
 
 vec4 draw_vectorscope(vec2 px) {
@@ -5147,17 +5143,19 @@ vec4 draw_vectorscope(vec2 px) {
 
     vec2 plane = vec2(2.0 * unit.x - 1.0, 1.0 - 2.0 * unit.y);
     float radius = length(plane);
-    float line_width = 2.0 / PREVIEW_VECTORSCOPE_EXTENT;
+    float pixel_size = 2.0 / PREVIEW_VECTORSCOPE_EXTENT;
     float axis_distance = min(abs(plane.x), abs(plane.y));
     float ring_distance = min(abs(radius - 0.5), abs(radius - 1.0));
 
-    vec3 tint = vec3(0.0);
-    if (axis_distance < line_width || ring_distance < line_width) {
-        tint = vec3(0.10);
-    }
+    float grid = grid_line_coverage(min(axis_distance, ring_distance) / pixel_size);
+    float fill, dash;
+    skin_tone_coverage(plane, pixel_size, fill, dash);
 
-    tint = max(tint, trace_color * sqrt(density));
-    return draw_skin_tone_reference(tint, plane, line_width);
+    vec3 trace = trace_color * sqrt(density);
+    vec4 base = mix(preview_plot_base(trace),
+                    vec4(max(trace, vec3(0.10, 0.04, 0.01)), 1.0), fill);
+    base = mix(base, vec4(max(trace, vec3(0.10)), 1.0), grid);
+    return preview_plot_color(base, max(trace, PREVIEW_REFERENCE_COLOR), dash);
 }
 
 bool glyph_pixel(uint glyph, vec2 p) {
