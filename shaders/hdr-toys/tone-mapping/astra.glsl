@@ -4986,36 +4986,6 @@ bool outside_panel_bounds(vec2 position, vec2 lower_bound, vec2 upper_bound) {
            any(greaterThan(position, upper_bound));
 }
 
-// Return false with transparent color outside the padded bounds,
-// or the panel background in the padding. Return true inside the panel.
-bool preview_panel_point(
-    vec2 px,
-    vec2 origin,
-    float extent,
-    out vec2 local,
-    out vec4 colour
-) {
-    vec2 padding = vec2(PAD * SCALE);
-    local = px - origin;
-
-    if (outside_panel_bounds(
-        px,
-        origin - padding,
-        origin + vec2(extent) + padding
-    )) {
-        colour = vec4(0.0);
-        return false;
-    }
-
-    if (any(lessThan(local, vec2(0.0))) ||
-        any(greaterThanEqual(local, vec2(extent)))) {
-        colour = PREVIEW_PANEL_BACKGROUND;
-        return false;
-    }
-
-    return true;
-}
-
 struct PlotPixel {
     vec2 lo;
     vec2 hi;
@@ -5193,31 +5163,7 @@ void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float 
     dash = stroke_coverage(dash_edge, dash_width);
 }
 
-vec4 draw_vectorscope(vec2 px) {
-    vec2 origin = vec2(
-        MARGIN * SCALE,
-        MARGIN * SCALE + PREVIEW_HISTOGRAM_EXTENT + GAP
-    );
-    vec2 local;
-    vec4 colour;
-
-    if (!preview_panel_point(
-        px,
-        origin,
-        PREVIEW_VECTORSCOPE_EXTENT,
-        local,
-        colour
-    )) {
-        return colour;
-    }
-
-    vec2 unit = local / PREVIEW_VECTORSCOPE_EXTENT;
-    uvec2 bin = min(
-        uvec2(unit * float(PREVIEW_VECTORSCOPE_SIZE)),
-        uvec2(PREVIEW_VECTORSCOPE_SIZE - 1u)
-    );
-    uint index = bin.y * PREVIEW_VECTORSCOPE_SIZE + bin.x;
-    uvec4 bin_values = preview_vectorscope_bins[index];
+vec3 vectorscope_bin_trace(uvec4 bin_values) {
     float count = float(bin_values.x);
     // Scale counts by the squared grid-size ratio to compensate for bin
     // area relative to the 128x128 reference.
@@ -5241,6 +5187,60 @@ vec4 draw_vectorscope(vec2 px) {
     vec3 trace_color = color_peak > 1e-4
         ? average_color / color_peak
         : vec3(1.0);
+    return trace_color * sqrt(density);
+}
+
+// Keep the layer premultiplied while averaging neighboring density bins.
+vec4 vectorscope_layer(vec3 trace, float fill, float grid, float dash) {
+    vec4 layer = mix(preview_plot_base(trace),
+                     vec4(max(trace, vec3(0.10, 0.04, 0.01)), 1.0), fill);
+    layer = mix(layer, vec4(max(trace, vec3(0.10)), 1.0), grid);
+    return mix(layer, vec4(max(trace, PREVIEW_REFERENCE_COLOR), 1.0), dash);
+}
+
+vec4 filtered_vectorscope_layer(PlotPixel pixel, float fill, float grid, float dash) {
+    const float bins_per_unit = float(PREVIEW_VECTORSCOPE_SIZE) / PREVIEW_VECTORSCOPE_EXTENT;
+    vec2 lo = pixel.lo * bins_per_unit;
+    vec2 hi = pixel.hi * bins_per_unit;
+    uvec2 first = uvec2(floor(lo));
+    uvec2 end = uvec2(ceil(hi));
+    vec4 empty = vectorscope_layer(vec3(0.0), fill, grid, dash);
+    vec4 sum = vec4(0.0);
+    for (uint y = first.y; y < end.y; y++) {
+        float height = signed_interval_overlap(lo.y, hi.y, float(y), float(y + 1u));
+        for (uint x = first.x; x < end.x; x++) {
+            uvec4 bin_values = preview_vectorscope_bins[y * PREVIEW_VECTORSCOPE_SIZE + x];
+            if (bin_values.x == 0u) continue;
+            float width = signed_interval_overlap(lo.x, hi.x, float(x), float(x + 1u));
+            vec3 trace = vectorscope_bin_trace(bin_values);
+            sum += width * height * (vectorscope_layer(trace, fill, grid, dash) - empty);
+        }
+    }
+    vec2 size = hi - lo;
+    return empty + sum / (size.x * size.y);
+}
+
+vec4 draw_vectorscope(vec2 px) {
+    vec2 origin = vec2(
+        MARGIN * SCALE,
+        MARGIN * SCALE + PREVIEW_HISTOGRAM_EXTENT + GAP
+    );
+    vec2 local;
+    PlotPixel pixel;
+    vec4 colour;
+
+    if (!preview_plot_pixel(
+        px,
+        origin,
+        PREVIEW_VECTORSCOPE_EXTENT,
+        local,
+        pixel,
+        colour
+    )) {
+        return colour;
+    }
+
+    vec2 unit = local / PREVIEW_VECTORSCOPE_EXTENT;
 
     vec2 plane = vec2(2.0 * unit.x - 1.0, 1.0 - 2.0 * unit.y);
     float radius = length(plane);
@@ -5252,11 +5252,7 @@ vec4 draw_vectorscope(vec2 px) {
     float fill, dash;
     skin_tone_coverage(plane, pixel_size, fill, dash);
 
-    vec3 trace = trace_color * sqrt(density);
-    vec4 base = mix(preview_plot_base(trace),
-                    vec4(max(trace, vec3(0.10, 0.04, 0.01)), 1.0), fill);
-    base = mix(base, vec4(max(trace, vec3(0.10)), 1.0), grid);
-    return preview_plot_color(base, max(trace, PREVIEW_REFERENCE_COLOR), dash);
+    return preview_chart_color(pixel, filtered_vectorscope_layer(pixel, fill, grid, dash));
 }
 
 const int PREVIEW_METRICS_CHARACTERS =
