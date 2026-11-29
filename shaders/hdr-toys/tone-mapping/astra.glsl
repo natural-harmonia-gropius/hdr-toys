@@ -4855,25 +4855,29 @@ float stroke_coverage(float signed_distance, float width) {
 }
 
 // The panel overlays, in the order render_metering_preview composites them.
-vec4 draw_highlights(float value) {
-    vec3 metrics = vec3(
-        to_float(metered_max_i),
-        to_float(metered_avg_i),
-        to_float(metered_min_i)
-    );
-    // Mark values beyond the percentile bounds with a 5 * JND PQ tolerance.
-    vec3 matches = vec3(
-        step(metrics.x - 5.0 * JND, value),
-        1.0 - step(5.0 * JND, abs(metrics.y - value)),
-        step(value, metrics.z + 5.0 * JND)
-    );
-
-    if (!(enable_metering > 1)) {
-        matches.y = 0.0;
+vec4 draw_highlights(float value, float pq_span) {
+    const float tolerance = 5.0 * JND;
+    float high = to_float(metered_max_i) - tolerance;
+    float average = to_float(metered_avg_i);
+    float low = to_float(metered_min_i) + tolerance;
+    if (pq_span == 0.0) {
+        vec3 matches = vec3(step(high, value),
+                            float(enable_metering > 1u && abs(value - average) < tolerance),
+                            step(value, low));
+        return vec4(matches, 0.75 * max(max(matches.r, matches.g), matches.b));
     }
 
-    float opacity = 0.75 * max(max(matches.x, matches.y), matches.z);
-    return vec4(matches, opacity);
+    // Map each PQ threshold to the fraction of the pixel below it.
+    vec4 thresholds = vec4(high, average - tolerance, average + tolerance, low);
+    vec4 below = clamp((thresholds - value) / pq_span + 0.5, 0.0, 1.0);
+    if (enable_metering <= 1u) below.z = below.y;
+    vec3 matches = vec3(1.0 - below.x, below.z - below.y, below.w);
+
+    // Count overlapping colors once for opacity. Only the part of AVG in
+    // the gap between MIN and MAX adds to their combined coverage.
+    float coverage = min(matches.r + matches.b, 1.0) +
+                     max(signed_interval_overlap(below.w, below.x, below.y, below.z), 0.0);
+    return coverage > 0.0 ? vec4(matches / coverage, 0.75 * coverage) : vec4(0.0);
 }
 
 // Stripe zones that contribute zero weight. The caller draws weighted
@@ -5326,12 +5330,15 @@ vec4 render_metering_preview() {
     vec2 layout_size = HOOKED_size / preview_scale();
     vec2 px = HOOKED_pos * layout_size;
     vec2 mp = preview_metering_position(HOOKED_pos);
+    // Evaluate the screen-space derivative before clipping the highlight mask.
+    float value = METERING_tex(mp).x;
+    float pq_span = fwidth(value);
     vec4 bounds = vec4(active_zone_bounds(metered_active_margins));
     vec2 matrix_position = mp * vec2(PREVIEW_MATRIX_SIZE);
     bool inside = all(greaterThanEqual(matrix_position, bounds.xz)) &&
                   all(lessThan(matrix_position, bounds.yw));
     if (inside) {
-        color.rgb = composite_preview_layer(color.rgb, draw_highlights(METERING_tex(mp).x));
+        color.rgb = composite_preview_layer(color.rgb, draw_highlights(value, pq_span));
     }
     if (enable_metering > 1u) {
         color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
