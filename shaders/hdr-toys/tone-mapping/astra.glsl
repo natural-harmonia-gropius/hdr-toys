@@ -501,7 +501,7 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!HEIGHT METERING.h
 //!WHEN spatial_stable_level 0 >
 //!COMPUTE 16 16 16 16
-//!DESC metering (spatial stabilization, blur)
+//!DESC metering (spatial stabilization)
 
 // The 512x288 analysis map fills exactly 32x18 workgroups of 16x16 texels.
 // Clamp the source halo before filtering and keep the horizontal intermediate
@@ -618,7 +618,7 @@ void hook() {
 //!WIDTH METERING.w
 //!HEIGHT METERING.h
 //!COMPUTE 32 32 16 16
-//!DESC metering (histogram and matrix zones)
+//!DESC metering (collect measurements)
 
 shared uint shistogram[1024];
 shared uint smax_rgb;
@@ -3551,7 +3551,7 @@ void hook() {
 //!HEIGHT 1
 //!COMPUTE 1 1 128 1
 //!WHEN preview_metering
-//!DESC metering (preview, clear histogram and vectorscope)
+//!DESC metering (preview, reset scopes)
 
 // 72 groups of 128 threads cover the 96x96 bins, one bin per thread.
 void hook() {
@@ -3576,7 +3576,7 @@ void hook() {
 //!HEIGHT 144
 //!COMPUTE 16 16 16 16
 //!WHEN preview_metering
-//!DESC metering (preview, exposed histogram and ab projection)
+//!DESC metering (preview, collect scope samples)
 
 // Sample the linear RGB input before exposure, convert with the forward
 // LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
@@ -3842,7 +3842,7 @@ void hook() {
 //!HEIGHT 1
 //!COMPUTE 256 1 256 1
 //!WHEN preview_metering
-//!DESC metering (preview, histogram and metrics preparation)
+//!DESC metering (preview, prepare overlay)
 
 // Histogram heights are constant across each four-pixel bin, while the tone
 // curve varies once per plot column. Convert counts to logarithmic heights
@@ -4757,7 +4757,7 @@ vec4 hook() {
 //!BIND PREVIEW_HISTOGRAM
 //!BIND PREVIEW_METRICS
 //!WHEN preview_metering
-//!DESC metering (preview)
+//!DESC metering (preview, composite overlay)
 
 // Nominal PQ code-distance unit used by metering thresholds.
 const float JND = 1.0 / 720.0;
