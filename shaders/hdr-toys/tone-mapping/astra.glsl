@@ -4926,6 +4926,12 @@ float edge_coverage(float signed_distance_px) {
     return clamp(0.5 - signed_distance_px, 0.0, 1.0);
 }
 
+float grid_line_coverage(float distance_px) {
+    const float width = 0.6;
+    // A subpixel stroke covers at most its width within a one-pixel filter.
+    return min(width, edge_coverage(distance_px - 0.5 * width));
+}
+
 vec4 preview_plot_base(vec3 tint) {
     return any(greaterThan(tint, vec3(0.0)))
         ? vec4(tint, 1.0)
@@ -5025,30 +5031,26 @@ vec4 draw_histogram(vec2 px) {
     uint index = column / PREVIEW_HISTOGRAM_BIN_WIDTH;
     float current_height = preview_histogram_current[index];
     float plot_span = PREVIEW_HISTOGRAM_EXTENT - 1.0;
-    float pq_input = float(column) / plot_span;
-    float level = 1.0 - floor(local.y) / plot_span;
-
-    vec3 tint = vec3(0.0);
-
-    float grid_distance = abs(fract(level * 4.0 + 0.5) - 0.5);
-    if (grid_distance < 0.012) {
-        tint = vec3(0.10);
-    }
+    float row = floor(local.y);
+    float level = 1.0 - row / plot_span;
+    float grid_spacing = plot_span * 0.25;
+    float grid_distance = abs(row - round(row / grid_spacing) * grid_spacing);
+    vec4 base = mix(PREVIEW_PANEL_BACKGROUND, vec4(vec3(0.10), 1.0),
+                    grid_line_coverage(grid_distance));
 
     if (current_height > 0.0 && level <= current_height) {
-        tint = vec3(0.12, 0.72, 0.92);
+        base = vec4(0.12, 0.72, 0.92, 1.0);
     }
 
-    if (abs(level - pq_input) <= 0.75 / plot_span) {
-        tint = vec3(0.48);
-    }
+    float diagonal_distance = abs(plot_span - row - float(column)) * inversesqrt(2.0);
+    base = mix(base, vec4(vec3(0.48), 1.0), grid_line_coverage(diagonal_distance));
 
     if (preview_cut_marker(local)) {
         return vec4(1.0, 0.0, 0.0, 1.0);
     }
 
-    float coverage = preview_curve_coverage(column, plot_span - floor(local.y), plot_span);
-    return preview_plot_color(preview_plot_base(tint), PREVIEW_REFERENCE_COLOR, coverage);
+    float coverage = preview_curve_coverage(column, plot_span - row, plot_span);
+    return preview_plot_color(base, PREVIEW_REFERENCE_COLOR, coverage);
 }
 
 // ITU-R BT.2525-0 HLG reference for Fitzpatrick skin types 1-4. Saturation
