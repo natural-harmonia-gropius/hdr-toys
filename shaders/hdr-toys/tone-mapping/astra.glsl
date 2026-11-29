@@ -286,7 +286,7 @@
 //!VAR uint preview_metrics_count
 //!VAR float preview_metrics_max_width
 //!VAR float preview_metrics_widths[8]
-//!VAR uint preview_metrics_glyphs[104]
+//!VAR uint preview_metrics_glyphs[96]
 //!STORAGE
 
 //!BUFFER PREVIEW_HISTOGRAM
@@ -4670,7 +4670,9 @@ int metrics_row_slot(int position, int metering) {
     return 0;
 }
 
-const uint PREVIEW_METRICS_CHARACTERS = 13u;
+// MAX:10000.00 fills a row. Signed EV is limited to 64 stops in magnitude.
+const uint PREVIEW_METRICS_CHARACTERS =
+    uint(preview_metrics_glyphs.length() / preview_metrics_widths.length());
 
 // Write a signed decimal with two fractional digits and return the next slot.
 uint write_metric_number(uint cursor, float value) {
@@ -5153,7 +5155,8 @@ bool glyph_pixel(uint glyph, vec2 p) {
     return (glyph & (1u << bit)) != 0u;
 }
 
-const int PREVIEW_METRICS_CHARACTERS = 13;
+const int PREVIEW_METRICS_CHARACTERS =
+    preview_metrics_glyphs.length() / preview_metrics_widths.length();
 
 vec4 draw_metrics_row(int row, vec2 origin, vec2 px) {
     vec2 local = (px - origin) / SCALE;
