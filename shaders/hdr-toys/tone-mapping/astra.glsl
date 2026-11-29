@@ -4355,8 +4355,11 @@ float highlight_detail_weight(float j) {
 float sample_highlight_band(float j) {
     // Joint bilinear upsampling. A thin feature without a matching guide
     // sample gets proportionally less correction. Gather order is 01,11,10,00.
-    vec2 uv = DETAIL_pos;
-    vec2 f = fract(uv * DETAIL_size - 0.5);
+    vec2 position = DETAIL_pos * DETAIL_size - 0.5;
+    vec2 f = fract(position);
+    // Gather at the center of the same four texels used for the weights.
+    // On odd frame sizes DETAIL_pos can fall close to a gather boundary.
+    vec2 uv = (floor(position) + 1.0) * DETAIL_pt;
     vec4 spatial = vec4(1.0 - f.x, f.x, f.x, 1.0 - f.x) *
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
