@@ -4806,8 +4806,8 @@ const vec3 PREVIEW_REFERENCE_COLOR = vec3(1.0, 0.78, 0.12);
 // The yellow curve plots the neutral LUT in PQ, with exposed input on
 // the horizontal axis and output on the vertical axis.
 const float PREVIEW_HISTOGRAM_EXTENT = float(preview_histogram_curve.length());
-const uint PREVIEW_HISTOGRAM_BIN_WIDTH =
-    uint(preview_histogram_curve.length() / preview_histogram_current.length());
+const float PREVIEW_HISTOGRAM_BIN_WIDTH =
+    PREVIEW_HISTOGRAM_EXTENT / float(preview_histogram_current.length());
 
 // A confirmed shot cut marks the histogram's upper-left corner.
 const float PREVIEW_CUT_MARKER_SIZE = 4.0 * SCALE;
@@ -5016,6 +5016,50 @@ bool preview_panel_point(
     return true;
 }
 
+struct PlotPixel {
+    vec2 lo;
+    vec2 hi;
+    float coverage;
+    float padding_alpha;
+};
+
+// Clip the output pixel to the plot in layout coordinates. The uncovered
+// part can contain panel padding and transparent space outside the panel.
+bool preview_plot_pixel(
+    vec2 px,
+    vec2 origin,
+    float extent,
+    out vec2 local,
+    out PlotPixel pixel,
+    out vec4 colour
+) {
+    float scale = preview_scale();
+    float half_pixel = 0.5 / scale;
+    float padding = PAD * SCALE;
+    local = px - origin;
+    if (outside_panel_bounds(local, vec2(-padding - half_pixel),
+                             vec2(extent + padding + half_pixel))) {
+        colour = vec4(0.0);
+        return false;
+    }
+
+    pixel.lo = max(local - half_pixel, 0.0);
+    pixel.hi = min(local + half_pixel, extent);
+    vec2 span = clamp((pixel.hi - pixel.lo) * scale, 0.0, 1.0);
+    pixel.coverage = span.x * span.y;
+    float panel = rectangle_coverage((local - 0.5 * extent) * scale,
+                                     vec2((0.5 * extent + padding) * scale));
+    pixel.padding_alpha = max(panel - pixel.coverage, 0.0) * PREVIEW_PANEL_BACKGROUND.a;
+    colour = vec4(PREVIEW_PANEL_BACKGROUND.rgb, pixel.padding_alpha);
+    return pixel.coverage > 0.0;
+}
+
+vec4 preview_chart_color(PlotPixel pixel, vec4 premultiplied_plot) {
+    vec4 layer = premultiplied_plot * pixel.coverage +
+                 vec4(PREVIEW_PANEL_BACKGROUND.rgb, 1.0) * pixel.padding_alpha;
+    return vec4(layer.rgb / layer.a, layer.a);
+}
+
 // Paint the histogram's upper-left corner while the current frame is a
 // confirmed shot cut.
 bool preview_cut_marker(vec2 local) {
@@ -5049,45 +5093,64 @@ float preview_curve_coverage(float column, float row, float plot_span) {
     return stroke_coverage(sqrt(distance_sq) - half_width, 2.0 * half_width);
 }
 
+// Integrate the bars over the part of the output pixel inside the plot.
+float histogram_bars_coverage(vec2 lo, vec2 hi) {
+    uint first = uint(lo.x / PREVIEW_HISTOGRAM_BIN_WIDTH);
+    uint end = uint(ceil(hi.x / PREVIEW_HISTOGRAM_BIN_WIDTH));
+    float area = 0.0;
+    for (uint bin = first; bin < end; bin++) {
+        float height = preview_histogram_current[bin];
+        if (height <= 0.0) continue;
+        // Levels run between the first and last row centers. A full bar
+        // includes the half row above the first center.
+        float top = height >= 1.0 ? 0.0 :
+                    0.5 + (1.0 - height) * (PREVIEW_HISTOGRAM_EXTENT - 1.0);
+        float dy = max(hi.y - max(lo.y, top), 0.0);
+        float left = float(bin) * PREVIEW_HISTOGRAM_BIN_WIDTH;
+        float dx = signed_interval_overlap(lo.x, hi.x, left, left + PREVIEW_HISTOGRAM_BIN_WIDTH);
+        area += dx * dy;
+    }
+    vec2 size = hi - lo;
+    return clamp(area / (size.x * size.y), 0.0, 1.0);
+}
+
 vec4 draw_histogram(vec2 px) {
     vec2 origin = vec2(MARGIN * SCALE);
     vec2 local;
+    PlotPixel pixel;
     vec4 colour;
 
-    if (!preview_panel_point(
+    if (!preview_plot_pixel(
         px,
         origin,
         PREVIEW_HISTOGRAM_EXTENT,
         local,
+        pixel,
         colour
     )) {
         return colour;
     }
 
-    uint index = uint(local.x) / PREVIEW_HISTOGRAM_BIN_WIDTH;
-    float current_height = preview_histogram_current[index];
     float plot_span = PREVIEW_HISTOGRAM_EXTENT - 1.0;
     // Curve samples sit at column centers; retain subpixel positions between them.
     vec2 plot = clamp(local - 0.5, 0.0, plot_span);
-    float level = 1.0 - plot.y / plot_span;
     float grid_spacing = plot_span * 0.25;
     float grid_distance = abs(plot.y - round(plot.y / grid_spacing) * grid_spacing);
     vec4 base = mix(PREVIEW_PANEL_BACKGROUND, vec4(vec3(0.10), 1.0),
                     grid_line_coverage(grid_distance));
 
-    if (current_height > 0.0 && level <= current_height) {
-        base = vec4(0.12, 0.72, 0.92, 1.0);
-    }
+    float bars = histogram_bars_coverage(pixel.lo, pixel.hi);
+    base = mix(base, vec4(0.12, 0.72, 0.92, 1.0), bars);
 
     float diagonal_distance = abs(plot_span - plot.y - plot.x) * inversesqrt(2.0);
     base = mix(base, vec4(vec3(0.48), 1.0), grid_line_coverage(diagonal_distance));
 
     if (preview_cut_marker(local)) {
-        return vec4(1.0, 0.0, 0.0, 1.0);
+        return preview_chart_color(pixel, vec4(1.0, 0.0, 0.0, 1.0));
     }
 
     float coverage = preview_curve_coverage(plot.x, plot_span - plot.y, plot_span);
-    return preview_plot_color(base, PREVIEW_REFERENCE_COLOR, coverage);
+    return preview_chart_color(pixel, mix(base, vec4(PREVIEW_REFERENCE_COLOR, 1.0), coverage));
 }
 
 // ITU-R BT.2525-0 HLG reference for Fitzpatrick skin types 1-4. Saturation
