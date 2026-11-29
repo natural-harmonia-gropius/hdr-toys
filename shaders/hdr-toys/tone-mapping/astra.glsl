@@ -5089,7 +5089,7 @@ vec4 draw_vectorscope(vec2 px) {
         return colour;
     }
 
-    vec2 unit = (local + 0.5) / PREVIEW_VECTORSCOPE_EXTENT;
+    vec2 unit = local / PREVIEW_VECTORSCOPE_EXTENT;
     uvec2 bin = min(
         uvec2(unit * float(PREVIEW_VECTORSCOPE_SIZE)),
         uvec2(PREVIEW_VECTORSCOPE_SIZE - 1u)
