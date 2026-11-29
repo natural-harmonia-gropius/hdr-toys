@@ -4677,7 +4677,7 @@ uint write_metric_number(uint cursor, float value) {
     uint hundredths = number_fixed_value(value);
     uint whole = hundredths / 100u;
     uint fraction = hundredths % 100u;
-    if (value < 0.0) {
+    if (value < 0.0 && hundredths != 0u) {
         preview_metrics_glyphs[cursor++] = FONT_MINUS;
     }
 
