@@ -4988,11 +4988,12 @@ bool preview_cut_marker(vec2 local) {
 }
 
 float preview_curve_coverage(uint column, float row, float plot_span) {
-    // A 1.5 px half-width plus the 0.5 px filter reaches two columns.
-    uint first = uint(max(int(column) - 2, 0));
-    uint last = min(column + 2u, uint(plot_span));
+    const float half_width = 1.0;
+    const int reach = int(ceil(half_width + 0.5));
+    uint first = uint(max(int(column) - reach, 0));
+    uint last = min(column + uint(reach), uint(plot_span));
     float y = preview_histogram_curve[first] * plot_span;
-    float distance_sq = 4.0;
+    float distance_sq = float(reach * reach);
     for (uint i = first; i < last; i++) {
         float next_y = preview_histogram_curve[i + 1u] * plot_span;
         vec2 segment = vec2(1.0, next_y - y);
@@ -5002,7 +5003,7 @@ float preview_curve_coverage(uint column, float row, float plot_span) {
         distance_sq = min(distance_sq, dot(delta, delta));
         y = next_y;
     }
-    return edge_coverage(sqrt(distance_sq) - 1.5);
+    return edge_coverage(sqrt(distance_sq) - half_width);
 }
 
 vec4 draw_histogram(vec2 px) {
@@ -5087,7 +5088,7 @@ vec4 draw_skin_tone_reference(vec3 tint, vec2 plane, float pixel_size) {
     float last_dash = ceil(ray_length / 8.0) - 1.0;
     float start = 8.0 * clamp(floor((along + 2.0) / 8.0), 0.0, last_dash);
     float end = min(start + 4.0, ray_length);
-    float dash_edge = max(max(start - along, along - end), across - 1.0);
+    float dash_edge = max(max(start - along, along - end), across - 0.5);
     float dash = edge_coverage(dash_edge);
 
     return preview_plot_color(sector, max(tint, PREVIEW_REFERENCE_COLOR), dash);
