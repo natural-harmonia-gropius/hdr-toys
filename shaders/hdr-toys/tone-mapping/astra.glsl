@@ -4085,8 +4085,8 @@ vec3 fetch_lut3d_raw(int lut, ivec3 texel) {
 // coordinates into the corresponding interpolation order.
 void select_tetrahedron(
     vec3 fraction,
-    out ivec3 second_offset,
-    out ivec3 third_offset,
+    out bvec3 second_axes,
+    out bvec3 third_axes,
     out vec3 weights
 ) {
     // Step along the largest axis first, then the two largest axes.
@@ -4094,8 +4094,8 @@ void select_tetrahedron(
     bool x_ge_y = fraction.x >= fraction.y;
     bool x_ge_z = fraction.x >= fraction.z;
     bool y_ge_z = fraction.y >= fraction.z;
-    second_offset = ivec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
-    third_offset = ivec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
+    second_axes = bvec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
+    third_axes = bvec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
 
     float xy_min = min(fraction.x, fraction.y);
     float xy_max = max(fraction.x, fraction.y);
@@ -4103,6 +4103,14 @@ void select_tetrahedron(
         max(xy_max, fraction.z),
         max(xy_min, min(xy_max, fraction.z)),
         min(xy_min, fraction.z)
+    );
+}
+
+ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
+    return ivec3(
+        use_upper.x ? upper.x : lower.x,
+        use_upper.y ? upper.y : lower.y,
+        use_upper.z ? upper.z : lower.z
     );
 }
 
@@ -4116,23 +4124,22 @@ vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
         );
     vec3 position = sanitize_bounded(lut_coordinates, 0.0, 1.0) *
                     vec3(last_texel);
-    ivec3 base_texel = ivec3(floor(position));
+    ivec3 lower_texel = ivec3(floor(position));
     vec3 fraction = fract(position);
 
-    ivec3 second_offset;
-    ivec3 third_offset;
+    bvec3 second_axes;
+    bvec3 third_axes;
     vec3 weights;
-    select_tetrahedron(fraction, second_offset, third_offset, weights);
+    select_tetrahedron(fraction, second_axes, third_axes, weights);
 
-    ivec3 texel0 = base_texel;
-    ivec3 texel1 = min(base_texel + second_offset, last_texel);
-    ivec3 texel2 = min(base_texel + third_offset, last_texel);
-    ivec3 texel3 = min(base_texel + ivec3(1), last_texel);
+    ivec3 upper_texel = min(lower_texel + 1, last_texel);
+    ivec3 texel1 = select_lut_texel(lower_texel, upper_texel, second_axes);
+    ivec3 texel2 = select_lut_texel(lower_texel, upper_texel, third_axes);
 
-    vec3 value0 = fetch_lut3d_raw(lut, texel0);
+    vec3 value0 = fetch_lut3d_raw(lut, lower_texel);
     vec3 value1 = fetch_lut3d_raw(lut, texel1);
     vec3 value2 = fetch_lut3d_raw(lut, texel2);
-    vec3 value3 = fetch_lut3d_raw(lut, texel3);
+    vec3 value3 = fetch_lut3d_raw(lut, upper_texel);
 
     vec3 interpolated = value0
                       + weights.x * (value1 - value0)
