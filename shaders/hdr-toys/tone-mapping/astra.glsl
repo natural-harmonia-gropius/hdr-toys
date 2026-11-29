@@ -4276,8 +4276,7 @@ bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
 
     // Apply the same finite, nonnegative RGB test as the boundary pass.
     // A channel above reference white can still pass this test.
-    return !any(isnan(rgb)) && !any(isinf(rgb)) &&
-           all(greaterThanEqual(rgb, vec3(0.0)));
+    return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
 }
 
 float sample_chroma_boundary(vec2 ab, float lightness) {
