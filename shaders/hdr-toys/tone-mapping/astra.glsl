@@ -4448,8 +4448,7 @@ vec4 hook() {
 // reads these prepared buffers instead of formatting values per pixel.
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
-const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = 256u;
-const float PREVIEW_HISTOGRAM_PLOT_WIDTH = 254.0;
+const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
 
 const int PREVIEW_FORWARD_LUT_SIZE = 65;
 const int PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -4536,12 +4535,8 @@ void prepare_preview_histogram_bin(uint index) {
 }
 
 void prepare_preview_curve_column(uint index) {
-    float local_x = float(index) + 0.5;
-    float pq_input = clamp(
-        (local_x - 1.0) / PREVIEW_HISTOGRAM_PLOT_WIDTH,
-        0.0,
-        1.0
-    );
+    // The first and last column centers are the PQ endpoints.
+    float pq_input = float(index) / float(PREVIEW_HISTOGRAM_COLUMN_COUNT - 1u);
     preview_histogram_curve[index] = preview_curve_pq(pq_input);
 }
 
@@ -4833,9 +4828,9 @@ const float GAP = 6.0 * SCALE;
 // Cyan bars show the exposed frame distribution with logarithmic height.
 // The yellow curve plots the neutral LUT in PQ, with exposed input on
 // the horizontal axis and output on the vertical axis.
-const uint PREVIEW_HISTOGRAM_SIZE = 64u;
-const float PREVIEW_HISTOGRAM_BIN_WIDTH = 4.0;
-const float PREVIEW_HISTOGRAM_EXTENT = 256.0;
+const float PREVIEW_HISTOGRAM_EXTENT = float(preview_histogram_curve.length());
+const uint PREVIEW_HISTOGRAM_BIN_WIDTH =
+    uint(preview_histogram_curve.length() / preview_histogram_current.length());
 
 // A confirmed shot cut marks the histogram's upper-left corner.
 const float PREVIEW_CUT_MARKER_SIZE = 4.0 * SCALE;
@@ -5029,20 +5024,13 @@ vec4 draw_histogram(vec2 px) {
         return colour;
     }
 
-    uint index = min(
-        uint(local.x / PREVIEW_HISTOGRAM_BIN_WIDTH),
-        PREVIEW_HISTOGRAM_SIZE - 1u
-    );
-    uint column = min(
-        uint(floor(local.x)),
-        uint(PREVIEW_HISTOGRAM_EXTENT) - 1u
-    );
+    uint column = uint(local.x);
+    uint index = column / PREVIEW_HISTOGRAM_BIN_WIDTH;
     float current_height = preview_histogram_current[index];
-    float plot_width = PREVIEW_HISTOGRAM_EXTENT - 2.0;
-    float plot_height = PREVIEW_HISTOGRAM_EXTENT - 2.0;
-    float pq_input = clamp((local.x - 1.0) / plot_width, 0.0, 1.0);
+    float plot_span = PREVIEW_HISTOGRAM_EXTENT - 1.0;
+    float pq_input = float(column) / plot_span;
     float pq_output = preview_histogram_curve[column];
-    float level = 1.0 - clamp((local.y - 1.0) / plot_height, 0.0, 1.0);
+    float level = 1.0 - floor(local.y) / plot_span;
 
     vec3 tint = vec3(0.0);
 
@@ -5055,11 +5043,11 @@ vec4 draw_histogram(vec2 px) {
         tint = vec3(0.12, 0.72, 0.92);
     }
 
-    if (abs(level - pq_input) <= 0.75 / plot_height) {
+    if (abs(level - pq_input) <= 0.75 / plot_span) {
         tint = vec3(0.48);
     }
 
-    if (abs(level - pq_output) <= 1.5 / plot_height) {
+    if (abs(level - pq_output) <= 1.5 / plot_span) {
         tint = vec3(1.0, 0.78, 0.12);
     }
 
