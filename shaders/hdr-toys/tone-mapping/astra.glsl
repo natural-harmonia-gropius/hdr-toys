@@ -1571,7 +1571,7 @@ void hook() { reduce_metering_statistics(); }
 // Online changepoint detection with diffusion score matching (DSM) and a
 // diagonal Gaussian model with known observation variance. A new-shot
 // hypothesis begins immediately before the current observation.
-// https://proceedings.mlr.press/v202/altamirano23a.html
+// [Robust and Scalable Bayesian Online Changepoint Detection](https://proceedings.mlr.press/v202/altamirano23a.html)
 //
 // The prior uses shot-mean statistics rotated into their covariance
 // eigenbasis. Each axis stores inverse variance as precision and
@@ -2551,8 +2551,8 @@ ExposureFilterStep reset_auto_exposure(float target) {
     return ExposureFilterStep(target, target, false, false);
 }
 
-// Continuous-time adaptation of WoLF's IMQ observation weighting:
-// https://arxiv.org/html/2405.05646v2 (equation 17).
+// Continuous-time adaptation of the WoLF IMQ weight in [Eq. (17)](https://arxiv.org/html/2405.05646v2#S3.E17).
+// [Outlier-robust Kalman Filtering through Generalised Bayes](https://doi.org/10.48550/arXiv.2405.05646)
 // With s = elapsed PTS / tau, integrate dP/ds = 1 - w^2 P^2 and
 // dx/ds = w^2 P (target - x), holding target, w and tau over this interval.
 // The closed-form evolution composes for a fixed target, weight and time
@@ -2916,8 +2916,6 @@ vec3 LMS_to_XYZ(vec3 LMS) {
     return LMS * M;
 }
 
-// Safdar et al., Optics Express (2017), Eq. (11): Iz = (L' + M') / 2.
-// https://doi.org/10.1364/OE.25.015131
 vec3 LMS_to_Iab(vec3 LMS) {
     const mat3 M = mat3(
         0.5,       0.5,       0.0,
@@ -2938,7 +2936,7 @@ vec3 Iab_to_LMS(vec3 Iab) {
 
 // The optimized LMS-to-Iab pair uses the encoded M channel for I.
 // The forward and inverse matrices use the same zero-offset convention.
-// [A Uniform and Hue Linear Color Space for Perceptual Image Processing Including HDR and Wide Gamut Image Signal](https://doi.org/10.2352/ISSN.2169-2629.2017.25.264)
+// [A Uniform and Hue Linear Color Space for Perceptual Image Processing Including HDR and Wide Gamut Image Signals](https://doi.org/10.2352/ISSN.2169-2629.2017.25.264)
 // [ZCAM, a colour appearance model based on a high dynamic range uniform colour space](https://doi.org/10.1364/OE.413659)
 vec3 LMS_to_Iab_optimized(vec3 LMS) {
     const mat3 M = mat3(
@@ -2990,7 +2988,7 @@ float hke_fh_hellwig(float h, float a1, float a2, float a3, float a4, float a5) 
 }
 
 // CIELAB: 0.1644, 0.0603, 0.1307, 0.0060
-// [The Helmholtz–Kohlrausch effect on display-based light colors and simulated substrate colors](https://doi.org/10.1002/col.22839)
+// [The Helmholtz-Kohlrausch effect on display-based light colors and simulated substrate colors](https://doi.org/10.1002/col.22839)
 float hke_fh_high(float h, float k1, float k2, float k3, float k4) {
     h = mod(mod(degrees(h), 360.0) + 360.0, 360.0);
     float by = k1 * abs(sin(radians((h - 90.0) / 2.0))) + k2;
@@ -4675,10 +4673,10 @@ vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
 // Use the smaller-to-larger lightness ratio for both brightening and
 // darkening, smooth its attenuation, and apply the local contrast gain
 // before compressing chroma against the gamut boundary.
-// [BT.2408: Guidance for operational practices in HDR television production](https://www.itu.int/pub/R-REP-BT.2408)
+// [Report ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408)
 //
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
-// [A Colour Appearance Model based on Jzazbz](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
+// [A Colour Appearance Model based on Jzazbz Colour Space](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
 // [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
 vec2 chroma_correction(vec2 ab, float l1, float l2) {
     float ratio_min = min(l1, l2) / max(max(l1, l2), 1e-6);
@@ -5064,7 +5062,7 @@ vec4 draw_histogram(vec2 px) {
 // is C / C_{max}, where C_{max} is the largest Jzazbz chroma of the Rec. 2020
 // primaries at the 1000-nit HLG nominal peak. The report's H-K-independent
 // a/b coordinates match this vectorscope even when J compensation is active.
-// [BT.2525: A method of skin tone analysis for programme production](https://www.itu.int/pub/R-REP-BT.2525)
+// [Report ITU-R BT.2525-0: A method of skin tone analysis for programme production](https://www.itu.int/pub/R-REP-BT.2525-2023)
 const vec2 BT2525_SKIN_HUE_RANGE = vec2(35.4, 70.6);
 const vec2 BT2525_SKIN_SATURATION_RANGE = vec2(0.085, 0.281);
 const float BT2525_HLG_MAX_PRIMARY_CHROMA = 0.34074623;
