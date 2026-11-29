@@ -3234,8 +3234,8 @@ float evaluate_tone_curve(float x) {
 // Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
 // ratios. Row 194 stores 1024 neutral-curve samples at J = index / 1023.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
-// tone mapping, detail guide, vectorscope and histogram passes in sync. Size the
-// CURVE_TEMPORAL history and display buffers to the curve sample count.
+// tone mapping, highlight lightness, vectorscope and histogram passes in sync.
+// Size the CURVE_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -3838,13 +3838,13 @@ void hook() {
 //!BIND HOOKED
 //!BIND LUTS
 //!BIND METADATA
-//!SAVE DETAIL
-//!COMPONENTS 2
+//!SAVE HIGHLIGHT_LIGHTNESS
+//!COMPONENTS 1
 //!WIDTH OUTPUT.w OUTPUT.w 2 % + 2 /
 //!HEIGHT OUTPUT.h OUTPUT.h 2 % + 2 /
 //!WHEN detail_recovery 0 >
 //!COMPUTE 16 16
-//!DESC tone mapping (astra, highlight detail guide)
+//!DESC tone mapping (astra, highlight lightness)
 
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
@@ -3874,10 +3874,52 @@ float sample_guide_jhk(vec3 coordinates) {
     return LUTS_mul * mix(j0, j1, p.g - g);
 }
 
-// The half-resolution RG guide stores Jhk and its signed detail band.
+// Project the four source texels before averaging Jhk. Mixing RGB first
+// can introduce a false lightness edge between equally bright colors.
+float source_texel_jhk(ivec2 texel) {
+    vec3 rgb = HOOKED_mul * texelFetch(HOOKED_raw, texel, 0).rgb;
+    return sample_guide_jhk(guide_rgb_to_lut_coordinates(rgb * exposure_scale));
+}
+
+float sample_guide_lightness(vec2 uv) {
+    vec2 position = uv * HOOKED_size - 0.5;
+    ivec2 base = ivec2(floor(position));
+    ivec2 last = ivec2(HOOKED_size) - 1;
+    ivec2 lower = clamp(base, ivec2(0), last);
+    ivec2 upper = clamp(base + 1, ivec2(0), last);
+    vec2 weight = fract(position);
+    float top = mix(
+        source_texel_jhk(lower), source_texel_jhk(ivec2(upper.x, lower.y)), weight.x
+    );
+    float bottom = mix(
+        source_texel_jhk(ivec2(lower.x, upper.y)), source_texel_jhk(upper), weight.x
+    );
+    return mix(top, bottom, weight.y);
+}
+
+void hook() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(out_image)))) {
+        return;
+    }
+    float j = sample_guide_lightness(HOOKED_pos);
+    imageStore(out_image, pixel, vec4(j, 0.0, 0.0, 1.0));
+}
+
+//!HOOK OUTPUT
+//!BIND HIGHLIGHT_LIGHTNESS
+//!BIND METADATA
+//!SAVE DETAIL
+//!COMPONENTS 2
+//!WIDTH HIGHLIGHT_LIGHTNESS.w
+//!HEIGHT HIGHLIGHT_LIGHTNESS.h
+//!WHEN detail_recovery 0 >
+//!COMPUTE 16 16
+//!DESC tone mapping (astra, highlight detail guide)
+
+// DETAIL stores center Jhk in R and the signed detail band in G.
 float guide_lightness(ivec2 pixel) {
-    vec3 exposed_rgb = HOOKED_tex(HOOKED_map(pixel)).rgb * exposure_scale;
-    return sample_guide_jhk(guide_rgb_to_lut_coordinates(exposed_rgb));
+    return HIGHLIGHT_LIGHTNESS_mul * texelFetch(HIGHLIGHT_LIGHTNESS_raw, pixel, 0).x;
 }
 
 const int DETAIL_RADIUS = 9;
