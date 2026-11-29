@@ -3958,6 +3958,14 @@ void hook() {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + DETAIL_RADIUS;
     int i = local.y * DETAIL_TILE + local.x;
     float j = guide_tile[i];
+    // The earliest recovery knee is 0.5 of output white. At that knee
+    // sample_highlight_band reaches down to 0.5 - 0.12 * 1.5 = 0.32 of
+    // white. Its lower bound rises with Jhk, so 0.25 leaves room for
+    // half-float rounding of the guide.
+    if (j < 0.25 * output_max_j) {
+        imageStore(out_image, p, vec4(j, 0.0, 0.0, 1.0));
+        return;
+    }
     float inv_range = 1.0 / max(0.12 * (output_max_j + j), 1e-5);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
