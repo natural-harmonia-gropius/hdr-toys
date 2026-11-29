@@ -4824,6 +4824,12 @@ const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
 const float PREVIEW_ZONE_WEIGHT_MAX = 4.0;
 
+// Layout units are output pixels at a short edge of 1080.
+float preview_scale() {
+    const float reference_short_edge = 1080.0;
+    return min(HOOKED_size.x, HOOKED_size.y) / reference_short_edge;
+}
+
 // The panel overlays, in the order render_metering_preview composites them.
 vec4 draw_highlights(float value) {
     vec3 metrics = vec3(
@@ -4855,7 +4861,8 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
 
     vec2 oriented_px = position * size;
     float phase = fract((oriented_px.x + oriented_px.y) / 16.0);
-    float aa = 1.0 / 11.3137085; // 1 px perpendicular to the stripe
+    // One output pixel perpendicular to the stripe.
+    float aa = 1.0 / (11.3137085 * preview_scale());
     float stripe = smoothstep(0.5 - aa, 0.5 + aa, phase) *
                    (1.0 - smoothstep(1.0 - aa, 1.0, phase));
     return vec4(mix(vec3(0.04), vec3(1.0), stripe), 0.80);
@@ -4867,7 +4874,7 @@ uvec4 active_zone_bounds(uint bits) {
     return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-vec4 draw_matrix_metering(vec2 position) {
+vec4 draw_matrix_metering(vec2 position, vec2 layout_size) {
     vec2 matrix_size = vec2(PREVIEW_MATRIX_SIZE);
     vec2 clamped_position = clamp(
         position,
@@ -4880,9 +4887,7 @@ vec4 draw_matrix_metering(vec2 position) {
     );
     uint index = zone.y * PREVIEW_MATRIX_SIZE.x + zone.x;
 
-    vec2 oriented_size = HOOKED_size.y > HOOKED_size.x
-        ? HOOKED_size.yx
-        : HOOKED_size;
+    vec2 oriented_size = layout_size.y > layout_size.x ? layout_size.yx : layout_size;
     vec2 cell_position = fract(clamped_position * matrix_size);
     vec2 cell_size = oriented_size / matrix_size;
     vec2 edge_distance = min(cell_position, 1.0 - cell_position) *
@@ -4941,15 +4946,14 @@ vec4 draw_matrix_metering(vec2 position) {
     return vec4(tint, opacity);
 }
 
-// A one-pixel transition is centered on the geometric edge.
-float edge_coverage(float signed_distance_px) {
-    return clamp(0.5 - signed_distance_px, 0.0, 1.0);
+// Filter layout-space distances over one output pixel.
+float edge_coverage(float signed_distance) {
+    return clamp(0.5 - signed_distance * preview_scale(), 0.0, 1.0);
 }
 
-float grid_line_coverage(float distance_px) {
+float grid_line_coverage(float distance) {
     const float width = 0.6;
-    // A subpixel stroke covers at most its width within a one-pixel filter.
-    return min(width, edge_coverage(distance_px - 0.5 * width));
+    return min(width * preview_scale(), edge_coverage(distance - 0.5 * width));
 }
 
 vec4 preview_plot_base(vec3 tint) {
@@ -5013,23 +5017,23 @@ bool preview_cut_marker(vec2 local) {
            ));
 }
 
-float preview_curve_coverage(uint column, float row, float plot_span) {
+float preview_curve_coverage(float column, float row, float plot_span) {
     const float half_width = 1.0;
-    const int reach = int(ceil(half_width + 0.5));
-    uint first = uint(max(int(column) - reach, 0));
-    uint last = min(column + uint(reach), uint(plot_span));
+    float reach = half_width + 0.5 / preview_scale();
+    uint first = uint(max(floor(column - reach), 0.0));
+    uint last = uint(min(ceil(column + reach), plot_span));
     float y = preview_histogram_curve[first] * plot_span;
-    float distance_sq = float(reach * reach);
+    float distance_sq = reach * reach;
     for (uint i = first; i < last; i++) {
         float next_y = preview_histogram_curve[i + 1u] * plot_span;
         vec2 segment = vec2(1.0, next_y - y);
-        vec2 offset = vec2(float(column) - float(i), row - y);
+        vec2 offset = vec2(column - float(i), row - y);
         float along = clamp(dot(offset, segment) / dot(segment, segment), 0.0, 1.0);
         vec2 delta = offset - along * segment;
         distance_sq = min(distance_sq, dot(delta, delta));
         y = next_y;
     }
-    return edge_coverage(sqrt(distance_sq) - half_width);
+    return min(2.0 * half_width * preview_scale(), edge_coverage(sqrt(distance_sq) - half_width));
 }
 
 vec4 draw_histogram(vec2 px) {
@@ -5047,14 +5051,14 @@ vec4 draw_histogram(vec2 px) {
         return colour;
     }
 
-    uint column = uint(local.x);
-    uint index = column / PREVIEW_HISTOGRAM_BIN_WIDTH;
+    uint index = uint(local.x) / PREVIEW_HISTOGRAM_BIN_WIDTH;
     float current_height = preview_histogram_current[index];
     float plot_span = PREVIEW_HISTOGRAM_EXTENT - 1.0;
-    float row = floor(local.y);
-    float level = 1.0 - row / plot_span;
+    // Curve samples sit at column centers; retain subpixel positions between them.
+    vec2 plot = clamp(local - 0.5, 0.0, plot_span);
+    float level = 1.0 - plot.y / plot_span;
     float grid_spacing = plot_span * 0.25;
-    float grid_distance = abs(row - round(row / grid_spacing) * grid_spacing);
+    float grid_distance = abs(plot.y - round(plot.y / grid_spacing) * grid_spacing);
     vec4 base = mix(PREVIEW_PANEL_BACKGROUND, vec4(vec3(0.10), 1.0),
                     grid_line_coverage(grid_distance));
 
@@ -5062,14 +5066,14 @@ vec4 draw_histogram(vec2 px) {
         base = vec4(0.12, 0.72, 0.92, 1.0);
     }
 
-    float diagonal_distance = abs(plot_span - row - float(column)) * inversesqrt(2.0);
+    float diagonal_distance = abs(plot_span - plot.y - plot.x) * inversesqrt(2.0);
     base = mix(base, vec4(vec3(0.48), 1.0), grid_line_coverage(diagonal_distance));
 
     if (preview_cut_marker(local)) {
         return vec4(1.0, 0.0, 0.0, 1.0);
     }
 
-    float coverage = preview_curve_coverage(column, plot_span - row, plot_span);
+    float coverage = preview_curve_coverage(plot.x, plot_span - plot.y, plot_span);
     return preview_plot_color(base, PREVIEW_REFERENCE_COLOR, coverage);
 }
 
@@ -5109,7 +5113,7 @@ void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float 
     float start = 8.0 * clamp(floor((along + 2.0) / 8.0), 0.0, last_dash);
     float end = min(start + 4.0, ray_length);
     float dash_edge = max(max(start - along, along - end), across - 0.5);
-    dash = edge_coverage(dash_edge);
+    dash = min(preview_scale(), edge_coverage(dash_edge));
 }
 
 vec4 draw_vectorscope(vec2 px) {
@@ -5201,19 +5205,12 @@ vec4 draw_metrics_row(int row, vec2 origin, vec2 px) {
     return glyph_pixel(glyph, position) ? vec4(1.0) : vec4(0.0);
 }
 
-vec4 draw_metrics_panel(vec2 px) {
+vec4 draw_metrics_panel(vec2 px, float layout_height) {
     int row_count = int(preview_metrics_count);
-    float metrics_bottom = HOOKED_size.y - MARGIN * SCALE - CHAR_H * SCALE;
+    float metrics_bottom = layout_height - MARGIN * SCALE - CHAR_H * SCALE;
     float metrics_top = metrics_bottom -
                         float(row_count - 1) * LINE_H * SCALE;
-    float chart_stack_bottom = MARGIN * SCALE +
-                               PREVIEW_HISTOGRAM_EXTENT +
-                               GAP +
-                               PREVIEW_VECTORSCOPE_EXTENT + PAD * SCALE;
-    float metrics_x = metrics_top - PAD * SCALE < chart_stack_bottom
-        ? MARGIN * SCALE + PREVIEW_VECTORSCOPE_EXTENT + GAP
-        : MARGIN * SCALE;
-    vec2 o0 = vec2(metrics_x, metrics_top);
+    vec2 o0 = vec2(MARGIN * SCALE, metrics_top);
     vec2 panel_min = o0 - vec2(PAD * SCALE);
     vec2 panel_max = vec2(
         o0.x + (preview_metrics_max_width + PAD) * SCALE,
@@ -5254,7 +5251,8 @@ vec2 preview_metering_position(vec2 position) {
 
 vec4 render_metering_preview() {
     vec4 color = HOOKED_tex(HOOKED_pos);
-    vec2 px = HOOKED_pos * HOOKED_size;
+    vec2 layout_size = HOOKED_size / preview_scale();
+    vec2 px = HOOKED_pos * layout_size;
     vec2 mp = preview_metering_position(HOOKED_pos);
     vec4 bounds = vec4(active_zone_bounds(metered_active_margins));
     vec2 matrix_position = mp * vec2(PREVIEW_MATRIX_SIZE);
@@ -5264,11 +5262,11 @@ vec4 render_metering_preview() {
         color.rgb = composite_preview_layer(color.rgb, draw_highlights(METERING_tex(mp).x));
     }
     if (enable_metering > 1u) {
-        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
+        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp, layout_size));
     }
     color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
     color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
-    color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px));
+    color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px, layout_size.y));
 
     return color;
 }
