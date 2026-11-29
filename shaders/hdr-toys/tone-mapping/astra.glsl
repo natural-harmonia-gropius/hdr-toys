@@ -4360,7 +4360,6 @@ vec2 chroma_correction(vec2 ab, float l1, float l2) {
 }
 
 float highlight_detail_weight(float j) {
-    if (detail_recovery <= 0.0) return 0.0;
     float knee = mix(0.5 * output_max_j, output_max_j, highlight_weight);
     float shoulder = smoothstep(knee, knee + max(0.15 * output_max_j, 1e-5), j);
     return detail_recovery * shoulder;
@@ -4383,28 +4382,34 @@ float sample_highlight_band(float j) {
     return dot(spatial * range * range, band);
 }
 
-float highlight_detail_correction(float detail, float mapped, float mapped_base, float weight) {
+float recover_highlight_lightness(float j, float mapped, float weight) {
+    float detail = sample_highlight_band(j);
+    float floor_j = max(0.004 * output_max_j, 1e-6);
+    if (abs(detail) <= floor_j) {
+        return mapped;
+    }
+    float mapped_base = sample_tone_curve_lut(j - detail);
+
     // Compare actual secants on the displayed curve in Jhk. Respect a
     // deliberately softened midtone slope and fade out sub-texture variation.
     float mapped_band = sign(detail) * (mapped - mapped_base);
     float target = abs(detail) * min(exp2(contrast_bias), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
-    float floor_j = max(0.004 * output_max_j, 1e-6);
     float signal = smoothstep(floor_j, 3.0 * floor_j, abs(detail));
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
     float room = max(min(output_max_j - mapped, mapped - output_min_j), 0.0);
-    return sign(detail) * amount * room / max(room + amount, 1e-8);
+    return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
 vec3 tone_mapping(vec3 lab) {
     float l2 = sample_tone_curve_lut(lab.x);
-    float weight = highlight_detail_weight(lab.x);
-    if (weight > 0.0) {
-        float detail = sample_highlight_band(lab.x);
-        float mapped_base = sample_tone_curve_lut(lab.x - detail);
-        l2 += highlight_detail_correction(detail, l2, mapped_base, weight);
+    if (detail_recovery > 0.0) {
+        float weight = highlight_detail_weight(lab.x);
+        if (weight > 0.0) {
+            l2 = recover_highlight_lightness(lab.x, l2, weight);
+        }
     }
     vec2 ab2 = chroma_correction(lab.yz, lab.x, l2);
     return vec3(l2, ab2);
