@@ -3787,9 +3787,30 @@ void accumulate_preview_histogram() {
     }
 }
 
+vec3 sample_vectorscope_input() {
+    // Visit one of 8x8 subcell centers in each stratum. Every phase occurs
+    // once per 8x8 tile, and opposite strata use complementary phases.
+    uvec2 cell = gl_GlobalInvocationID.xy;
+    uvec2 phase = (cell + 2u * cell.yx + 1u) & 7u;
+    vec2 offset = (vec2(phase) + 0.5) / 8.0;
+    const vec2 grid = vec2(256.0, 144.0);
+    vec2 position = (vec2(cell) + offset) / grid;
+    if (HOOKED_size.y > HOOKED_size.x) {
+        position = vec2(position.y, 1.0 - position.x);
+    }
+
+    // HOOKED_map takes output pixel indices. Fetch one input texel to
+    // keep source colors distinct at edges.
+    vec2 uv = HOOKED_map(position * grid - 0.5);
+    ivec2 texel = clamp(
+        ivec2(uv * HOOKED_size), ivec2(0), ivec2(HOOKED_size) - 1
+    );
+    return HOOKED_mul * texelFetch(HOOKED_raw, texel, 0).rgb;
+}
+
 void hook() {
     accumulate_preview_histogram();
-    vec3 rgb = HOOKED_tex(HOOKED_pos).rgb;
+    vec3 rgb = sample_vectorscope_input();
     vec3 positive_rgb;
     vec3 absolute_rgb = sanitize_vectorscope_rgb(
         rgb,
