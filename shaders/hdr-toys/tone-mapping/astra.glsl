@@ -296,7 +296,7 @@
 //!STORAGE
 
 //!BUFFER PREVIEW_VECTORSCOPE
-//!VAR uint preview_vectorscope_bins[36864]
+//!VAR uvec4 preview_vectorscope_bins[9216]
 //!STORAGE
 
 //!HOOK OUTPUT
@@ -3550,32 +3550,19 @@ void hook() {
 //!BIND PREVIEW_HISTOGRAM
 //!SAVE EMPTY
 //!COMPONENTS 1
-//!WIDTH 96
-//!HEIGHT 96
-//!COMPUTE 16 16 16 16
+//!WIDTH 72
+//!HEIGHT 1
+//!COMPUTE 1 1 128 1
 //!WHEN preview_metering
 //!DESC metering (preview, clear histogram and vectorscope)
 
-const uint VECTORSCOPE_SIZE = 96u;
-const uint VECTORSCOPE_CHANNEL_COUNT = 4u;
-
+// 72 groups of 128 threads cover the 96x96 bins, one bin per thread.
 void hook() {
-    uvec2 position = gl_GlobalInvocationID.xy;
-    if (any(greaterThanEqual(position, uvec2(VECTORSCOPE_SIZE)))) {
-        return;
-    }
-
-    uint index = position.y * VECTORSCOPE_SIZE + position.x;
+    uint index = gl_GlobalInvocationID.x;
     if (index < uint(preview_histogram_counts.length())) {
         preview_histogram_counts[index] = 0u;
     }
-    uint base = index * VECTORSCOPE_CHANNEL_COUNT;
-    // Interleave count and RGB sums so clearing, scattering, and reading one
-    // bin touch adjacent addresses instead of four distant cache lines.
-    preview_vectorscope_bins[base + 0u] = 0u;
-    preview_vectorscope_bins[base + 1u] = 0u;
-    preview_vectorscope_bins[base + 2u] = 0u;
-    preview_vectorscope_bins[base + 3u] = 0u;
+    preview_vectorscope_bins[index] = uvec4(0u);
 }
 
 //!HOOK OUTPUT
@@ -3601,7 +3588,6 @@ const int VECTORSCOPE_LUT_SIZE = 65;
 const int VECTORSCOPE_LUT_LAST = VECTORSCOPE_LUT_SIZE - 1;
 const int VECTORSCOPE_RGB_TO_LAB_ROW = 0;
 const uint VECTORSCOPE_SIZE = 96u;
-const uint VECTORSCOPE_CHANNEL_COUNT = 4u;
 const float VECTORSCOPE_AB_RANGE = 0.36;
 const float VECTORSCOPE_COLOR_SCALE = 65535.0;
 
@@ -3807,7 +3793,6 @@ void hook() {
     );
     vec3 jab = sample_vectorscope_rgb_to_jab(absolute_rgb);
     uint index = vectorscope_bin(jab.yz);
-    uint base = index * VECTORSCOPE_CHANNEL_COUNT;
     float encoding_peak = max(
         max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b),
         1.0
@@ -3818,10 +3803,10 @@ void hook() {
 
     // The 256x144 sampling grid bounds each 16-bit channel sum below uint
     // overflow, even if every sample lands in the same vectorscope bin.
-    atomicAdd(preview_vectorscope_bins[base + 0u], 1u);
-    atomicAdd(preview_vectorscope_bins[base + 1u], encoded_rgb.r);
-    atomicAdd(preview_vectorscope_bins[base + 2u], encoded_rgb.g);
-    atomicAdd(preview_vectorscope_bins[base + 3u], encoded_rgb.b);
+    atomicAdd(preview_vectorscope_bins[index].x, 1u);
+    atomicAdd(preview_vectorscope_bins[index].y, encoded_rgb.r);
+    atomicAdd(preview_vectorscope_bins[index].z, encoded_rgb.g);
+    atomicAdd(preview_vectorscope_bins[index].w, encoded_rgb.b);
 }
 
 //!HOOK OUTPUT
@@ -4766,7 +4751,6 @@ const float PREVIEW_CUT_MARKER_INSET = SCALE;
 
 // Normalize density to a fixed 128x128 reference grid.
 const uint PREVIEW_VECTORSCOPE_SIZE = 96u;
-const uint PREVIEW_VECTORSCOPE_CHANNEL_COUNT = 4u;
 const float PREVIEW_VECTORSCOPE_DENSITY_REFERENCE_SIZE = 128.0;
 const float PREVIEW_VECTORSCOPE_EXTENT = 256.0;
 const float PREVIEW_VECTORSCOPE_AB_RANGE = 0.36;
@@ -5086,8 +5070,8 @@ vec4 draw_vectorscope(vec2 px) {
         uvec2(PREVIEW_VECTORSCOPE_SIZE - 1u)
     );
     uint index = bin.y * PREVIEW_VECTORSCOPE_SIZE + bin.x;
-    uint base = index * PREVIEW_VECTORSCOPE_CHANNEL_COUNT;
-    float count = float(preview_vectorscope_bins[base + 0u]);
+    uvec4 bin_values = preview_vectorscope_bins[index];
+    float count = float(bin_values.x);
     // Scale counts by the squared grid-size ratio to compensate for bin
     // area relative to the 128x128 reference.
     float resolution_scale = float(PREVIEW_VECTORSCOPE_SIZE) /
@@ -5098,11 +5082,7 @@ vec4 draw_vectorscope(vec2 px) {
         0.0,
         1.0
     );
-    vec3 color_sum = vec3(
-        preview_vectorscope_bins[base + 1u],
-        preview_vectorscope_bins[base + 2u],
-        preview_vectorscope_bins[base + 3u]
-    );
+    vec3 color_sum = vec3(bin_values.yzw);
     vec3 average_color = color_sum / max(
         count * PREVIEW_VECTORSCOPE_COLOR_SCALE,
         1.0
