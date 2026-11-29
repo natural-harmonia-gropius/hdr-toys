@@ -5216,7 +5216,9 @@ vec4 render_metering_preview() {
     float value = METERING_tex(mp).x;
 
     color.rgb = composite_preview_layer(color.rgb, draw_highlights(value));
-    color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
+    if (enable_metering > 1u) {
+        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
+    }
     color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
     color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
     color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px));
