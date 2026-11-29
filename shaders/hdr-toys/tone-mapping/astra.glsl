@@ -4830,6 +4830,30 @@ float preview_scale() {
     return min(HOOKED_size.x, HOOKED_size.y) / reference_short_edge;
 }
 
+// Positive for an overlap, negative for a gap.
+float signed_interval_overlap(float lo_a, float hi_a, float lo_b, float hi_b) {
+    return min(hi_a, hi_b) - max(lo_a, lo_b);
+}
+
+// Area of one output pixel inside a rectangle centered at the origin.
+float rectangle_coverage(vec2 offset_px, vec2 half_extent_px) {
+    vec2 lo = offset_px - 0.5;
+    vec2 hi = offset_px + 0.5;
+    float x = signed_interval_overlap(lo.x, hi.x, -half_extent_px.x, half_extent_px.x);
+    float y = signed_interval_overlap(lo.y, hi.y, -half_extent_px.y, half_extent_px.y);
+    return max(x, 0.0) * max(y, 0.0);
+}
+
+// Filter over one output pixel. Layout-space distances are negative inside.
+float edge_coverage(float signed_distance) {
+    return clamp(0.5 - signed_distance * preview_scale(), 0.0, 1.0);
+}
+
+// A subpixel stroke can cover at most its width in output pixels.
+float stroke_coverage(float signed_distance, float width) {
+    return min(width * preview_scale(), edge_coverage(signed_distance));
+}
+
 // The panel overlays, in the order render_metering_preview composites them.
 vec4 draw_highlights(float value) {
     vec3 metrics = vec3(
@@ -4852,17 +4876,10 @@ vec4 draw_highlights(float value) {
     return vec4(matches, opacity);
 }
 
-// Area of one output pixel inside a rectangle centered at the origin.
-float zone_rectangle_coverage(vec2 offset_px, vec2 half_extent_px) {
-    vec2 overlap = max(min(offset_px + 0.5, half_extent_px) -
-                       max(offset_px - 0.5, -half_extent_px), 0.0);
-    return overlap.x * overlap.y;
-}
-
 // Stripe zones that contribute zero weight. The caller draws weighted
 // zones as outlines, blue below the histogram mean and orange above it.
 vec4 draw_excluded_matrix_zone(vec2 position, vec2 offset_px, vec2 cell_size_px) {
-    float interior = zone_rectangle_coverage(offset_px, 0.5 * cell_size_px - preview_scale());
+    float interior = rectangle_coverage(offset_px, 0.5 * cell_size_px - preview_scale());
     float phase = fract((position.x + position.y) / 16.0);
     // One output pixel perpendicular to the stripe.
     float aa = 1.0 / (11.3137085 * preview_scale());
@@ -4921,8 +4938,8 @@ vec4 draw_matrix_metering(vec2 position) {
     // Center the two-layout-unit stroke on a rectangle spanning 30% of the cell.
     vec2 half_extent_px = 0.15 * cell_size_px;
     float half_stroke_px = preview_scale();
-    float coverage = zone_rectangle_coverage(offset_px, half_extent_px + half_stroke_px) -
-                     zone_rectangle_coverage(offset_px, half_extent_px - half_stroke_px);
+    float coverage = rectangle_coverage(offset_px, half_extent_px + half_stroke_px) -
+                     rectangle_coverage(offset_px, half_extent_px - half_stroke_px);
     if (coverage <= 0.0) {
         return vec4(0.0);
     }
@@ -4947,14 +4964,9 @@ vec4 draw_matrix_metering(vec2 position) {
     return vec4(tint, opacity * coverage);
 }
 
-// Filter layout-space distances over one output pixel.
-float edge_coverage(float signed_distance) {
-    return clamp(0.5 - signed_distance * preview_scale(), 0.0, 1.0);
-}
-
 float grid_line_coverage(float distance) {
     const float width = 0.6;
-    return min(width * preview_scale(), edge_coverage(distance - 0.5 * width));
+    return stroke_coverage(distance - 0.5 * width, width);
 }
 
 vec4 preview_plot_base(vec3 tint) {
@@ -5034,7 +5046,7 @@ float preview_curve_coverage(float column, float row, float plot_span) {
         distance_sq = min(distance_sq, dot(delta, delta));
         y = next_y;
     }
-    return min(2.0 * half_width * preview_scale(), edge_coverage(sqrt(distance_sq) - half_width));
+    return stroke_coverage(sqrt(distance_sq) - half_width, 2.0 * half_width);
 }
 
 vec4 draw_histogram(vec2 px) {
@@ -5113,8 +5125,9 @@ void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float 
     float last_dash = ceil(ray_length / 8.0) - 1.0;
     float start = 8.0 * clamp(floor((along + 2.0) / 8.0), 0.0, last_dash);
     float end = min(start + 4.0, ray_length);
-    float dash_edge = max(max(start - along, along - end), across - 0.5);
-    dash = min(preview_scale(), edge_coverage(dash_edge));
+    const float dash_width = 1.0;
+    float dash_edge = max(max(start - along, along - end), across - 0.5 * dash_width);
+    dash = stroke_coverage(dash_edge, dash_width);
 }
 
 vec4 draw_vectorscope(vec2 px) {
@@ -5201,14 +5214,14 @@ float metrics_text_coverage(vec2 position, int row_count) {
         if (glyph_y >= int(CHAR_H)) continue;
         int row = y / stride;
         int row_end = min(end.x, int(preview_metrics_widths[row]));
-        float height = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+        float height = signed_interval_overlap(lo.y, hi.y, float(y), float(y + 1));
         for (int x = first.x; x < row_end; x++) {
             int glyph_x = x % advance;
             if (glyph_x >= int(CHAR_W)) continue;
             uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + x / advance];
             uint bit = uint(glyph_y * int(CHAR_W) + glyph_x);
             if ((glyph & (1u << bit)) != 0u) {
-                float width = min(hi.x, float(x + 1)) - max(lo.x, float(x));
+                float width = signed_interval_overlap(lo.x, hi.x, float(x), float(x + 1));
                 area += width * height;
             }
         }
