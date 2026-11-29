@@ -506,175 +506,158 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 
 // Determine the active picture before spatial smoothing spreads the matte
 // into the image. Measurements and preview share the accepted rectangle.
-// Each side votes independently for a constant-luminance matte. Positions
-// are in the oriented 512x288 metering map; accepted bounds use 2x2 quads.
+// Each margin counts whole 32x32 zones from its edge of the 512x288 map.
 const float JND = 1.0 / 720.0;
 const float BORDER_FLAT_TOLERANCE = 3 * JND;
 const float BORDER_STEP_MIN = 7 * JND;
-const uint BORDER_MIN_VOTES = 11u; // One third of the 32 probes, rounded up.
 
 shared float border_outer[128];
-shared uint border_margin[4];
 shared uint border_outer_mask[4];
-shared uint border_depth_votes[256];
-shared uint border_best[4];
-shared uint border_support[4];
-
-ivec2 border_probe_position(uint side, uint ray, uint depth) {
-    // Keep one jittered probe in each of 32 equally spaced spans. The same
-    // ray is sampled across depths, avoiding aliasing with lettering.
-    uint span = side < 2u ? 288u : 512u;
-    uint along = (8u * ray + 1u + (5u * ray) % 7u) * span / 256u;
-    if (side < 2u) {
-        return ivec2(side == 0u ? depth : 511u - depth, along);
-    }
-    return ivec2(along, side == 2u ? depth : 287u - depth);
-}
+shared uint border_center_support[4];
+shared uint border_zone_masks[36];
+shared uint border_zone_count[4];
+shared uint border_step_votes[20];
+shared uint border_confirmed[4];
 
 float border_probe(uint side, uint ray, uint depth) {
-    ivec2 p = border_probe_position(side, ray, depth);
+    uint span = side < 2u ? 288u : 512u;
+    uint along = (8u * ray + 1u + (5u * ray) % 7u) * span / 256u;
+    ivec2 p = side < 2u
+        ? ivec2(side == 0u ? depth : 511u - depth, along)
+        : ivec2(along, side == 2u ? depth : 287u - depth);
     return METERING_mul * texelFetch(METERING_raw, p, 0).x;
 }
 
 float border_edge_reference(uint side) {
-    float a = border_outer[side * 32u + 3u];
-    float b = border_outer[side * 32u + 9u];
-    float c = border_outer[side * 32u + 15u];
-    float d = border_outer[side * 32u + 22u];
+    uint i = side * 32u;
+    float a = border_outer[i + 3u];
+    float b = border_outer[i + 9u];
+    float c = border_outer[i + 15u];
+    float d = border_outer[i + 22u];
     // Clamp the fifth reference probe to the middle pair of the other four.
     float lo = max(min(a, b), min(c, d));
     float hi = min(max(a, b), max(c, d));
-    return clamp(border_outer[side * 32u + 28u], min(lo, hi), max(lo, hi));
+    return clamp(border_outer[i + 28u], min(lo, hi), max(lo, hi));
 }
 
-bool border_is_flat(uint mask) {
-    // Probes 2-7 and 24-29 cover the two flanks of a centered subtitle.
-    return bitCount(mask) >= 26 ||
+bool border_covered(uint mask, int required) {
+    // Keep independent votes from both flanks when text covers the center.
+    return bitCount(mask) >= required ||
            (bitCount(mask & 0x000000fcu) >= 5 && bitCount(mask & 0x3f000000u) >= 5);
 }
 
-uint border_ray_transition(uint side, uint ray, float reference) {
-    uint strips = side < 2u ? 64u : 36u;
-    // Four successive non-matte strips contain one multiple of four.
-    // Scan these checkpoints first, then test only the seven strips that
-    // could contain the first uninterrupted run crossing each checkpoint.
-    for (uint check = 4u; check < strips; check += 4u) {
-        float value = border_probe(side, ray, 4u * check + 2u);
-        if (abs(value - reference) <= BORDER_FLAT_TOLERANCE) {
-            continue;
-        }
-        uint run = 0u;
-        for (uint i = check - 3u; i < min(check + 4u, strips); i++) {
-            float probe = i == check ? value : border_probe(side, ray, 4u * i + 2u);
-            run = abs(probe - reference) <= BORDER_FLAT_TOLERANCE ? 0u : run + 1u;
-            if (run == 4u) {
-                return i - 3u;
-            }
-        }
+bool border_fills_zone(uint side, uint ray, uint zone, float reference) {
+    uint last = (zone + 1u) * 32u - 1u;
+    float residual = abs(border_probe(side, ray, last) - reference);
+    if (residual <= BORDER_FLAT_TOLERANCE) {
+        return true;
     }
-    return 0u;
+    // Downscaling mixes the last matte texel with the picture. In that
+    // case the last texel should still be on the matte half of the step.
+    return abs(border_probe(side, ray, last - 2u) - reference) <= BORDER_FLAT_TOLERANCE &&
+           residual <= 0.5 * abs(border_probe(side, ray, last + 2u) - reference);
 }
 
-uint border_ray_support(uint side, uint ray, uint strip, float reference) {
-    uint depth = 4u * strip + 2u;
+bool border_ray_has_step(uint side, uint ray, uint depth, float reference) {
     float outside = border_probe(side, ray, depth - 4u);
     if (abs(outside - reference) > BORDER_FLAT_TOLERANCE) {
-        return 0u;
+        return false;
     }
-    float inner = border_probe(side, ray, depth);
-    float next = border_probe(side, ray, depth + 4u);
-    float before = border_probe(side, ray, depth >= 8u ? depth - 8u : 0u);
-    float step_size = max(abs(inner - outside), abs(next - inner));
-    uint strong = uint(step_size >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before)));
-    float contrast = max(abs(inner - reference), abs(next - reference));
-    if (contrast < BORDER_STEP_MIN) {
-        return strong;
-    }
-    // Locate the half-height crossing in a resampled transition. Each
-    // 6-bit field accumulates no more than 32 votes.
-    float half_step = min(0.5 * contrast, abs(inner - reference));
-    float near_edge = border_probe(side, ray, depth - 1u);
-    float far_edge = border_probe(side, ray, depth - 3u);
-    uint deeper = uint(abs(near_edge - outside) <= half_step);
-    uint shallower = uint(abs(far_edge - outside) <= half_step);
-    return strong | (1u << 6u) | (deeper << 12u) | (shallower << 18u);
+    float before = border_probe(side, ray, depth - 8u);
+    float inside = border_probe(side, ray, depth + 4u);
+    return abs(inside - outside) >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before));
 }
 
-uint border_margin_quads(uint side) {
-    uint best = border_best[side];
-    if (best == 0u) {
-        return 0u;
-    }
-    uint vote_bits = border_support[side];
+uint border_side_margin(uint side) {
     uint opposite = side ^ 1u;
-    bool strong = (vote_bits & 63u) >= BORDER_MIN_VOTES;
-    bool paired = (border_support[opposite] & 63u) >= BORDER_MIN_VOTES &&
-                  (best & 63u) == (border_best[opposite] & 63u);
-    if (!(strong || paired)) {
-        return 0u;
-    }
-    uint quad = 2u * (63u - (best & 63u));
-    uint eligible = (vote_bits >> 6u) & 63u;
-    if (eligible < 6u) {
-        return quad;
-    }
-    uint deeper = (vote_bits >> 12u) & 63u;
-    uint shallower = (vote_bits >> 18u) & 63u;
-    if (2u * deeper >= eligible) {
-        return quad + 1u;
-    }
-    return 2u * shallower >= eligible ? quad : quad - 1u;
+    uint count = border_zone_count[side];
+    bool paired = border_confirmed[opposite] != 0u && border_zone_count[opposite] == count;
+    return border_confirmed[side] != 0u || paired ? count : 0u;
 }
 
 uvec4 detect_border_margins(uint tid) {
     uint side = tid / 64u;
     uint lane = tid % 64u;
+    uint ray = lane % 32u;
     if (lane < 32u) {
-        border_outer[side * 32u + lane] = border_probe(side, lane, 2u);
+        border_outer[side * 32u + ray] = border_probe(side, ray, 2u);
     }
     if (lane == 0u) {
         border_outer_mask[side] = 0u;
-        border_best[side] = 0u;
-        border_support[side] = 0u;
+        border_center_support[side] = 0u;
     }
-    border_depth_votes[tid] = 0u;
+    if (tid < 36u) {
+        border_zone_masks[tid] = 0u;
+    }
+    if (tid < 20u) {
+        border_step_votes[tid] = 0u;
+    }
     barrier();
     float reference = border_edge_reference(side);
-    bool trace_ray = lane < 32u &&
-        abs(border_outer[side * 32u + min(lane, 31u)] - reference) <= BORDER_FLAT_TOLERANCE;
-    if (trace_ray) {
-        atomicOr(border_outer_mask[side], 1u << lane);
-    }
-    barrier();
-    if (trace_ray && border_is_flat(border_outer_mask[side])) {
-        uint strip = border_ray_transition(side, lane, reference);
-        if (strip != 0u) {
-            atomicAdd(border_depth_votes[64u * side + strip], 1u);
+    if (lane < 32u) {
+        float residual = abs(border_outer[side * 32u + ray] - reference);
+        if (residual <= BORDER_FLAT_TOLERANCE) {
+            atomicOr(border_outer_mask[side], 1u << ray);
+        }
+        // On a windowboxed frame the two corners may belong to the other
+        // pair of mattes. A tightly uniform central span still qualifies.
+        if (ray >= 4u && ray < 28u && residual <= JND) {
+            atomicAdd(border_center_support[side], 1u);
         }
     }
     barrier();
-    uint votes = border_depth_votes[tid];
-    if (votes >= BORDER_MIN_VOTES) {
-        // Prefer the shallower edge when two depths have equal support.
-        atomicMax(border_best[side], (votes << 6u) | (63u - lane));
-    }
-    barrier();
-    uint best = border_best[side];
-    if (best != 0u && lane < 32u) {
-        uint strip = 63u - (best & 63u);
-        atomicAdd(border_support[side], border_ray_support(side, lane, strip, reference));
+    bool possible = border_covered(border_outer_mask[side], 26) ||
+                    border_center_support[side] >= 22u;
+    // Probe one zone past the midpoint to confirm the innermost boundary.
+    uint stops = side < 2u ? 9u : 5u;
+    if (possible) {
+        for (uint zone = lane / 32u; zone < stops; zone += 2u) {
+            if (border_fills_zone(side, ray, zone, reference)) {
+                atomicOr(border_zone_masks[9u * side + zone], 1u << ray);
+            }
+        }
     }
     barrier();
     if (lane == 0u) {
-        border_margin[side] = border_margin_quads(side);
+        uint count = 0u;
+        for (uint zone = 0u; zone < stops; zone++) {
+            if (!border_covered(border_zone_masks[9u * side + zone], 20)) {
+                count = zone;
+                break;
+            }
+        }
+        border_zone_count[side] = count;
     }
     barrier();
-    uvec4 margin = uvec4(border_margin[0], border_margin[1], border_margin[2], border_margin[3]);
-    // Keep at least 128x96 analysis texels for a usable measurement.
-    return margin.x + margin.y <= 192u && margin.z + margin.w <= 96u ? margin : uvec4(0u);
+    uint count = border_zone_count[side];
+    if (count != 0u) {
+        // Search only the first mixed zone. Enough rays must cross a
+        // shared step at the same depth, as on a straight matte boundary.
+        for (uint sample_id = lane / 32u; sample_id < 5u; sample_id += 2u) {
+            uint depth = count * 32u + sample_id * 8u;
+            if (border_ray_has_step(side, ray, depth, reference)) {
+                atomicAdd(border_step_votes[5u * side + sample_id], 1u);
+            }
+        }
+    }
+    barrier();
+    if (lane == 0u) {
+        uint first = 5u * side;
+        uint strong = max(max(border_step_votes[first], border_step_votes[first + 1u]),
+                          max(border_step_votes[first + 2u], border_step_votes[first + 3u]));
+        border_confirmed[side] = uint(max(strong, border_step_votes[first + 4u]) >= 11u);
+    }
+    barrier();
+    if (tid != 0u) {
+        return uvec4(0u);
+    }
+    uvec4 margin = uvec4(border_side_margin(0u), border_side_margin(1u),
+                         border_side_margin(2u), border_side_margin(3u));
+    // Keep at least four columns and three rows for metering.
+    return margin.x + margin.y <= 12u && margin.z + margin.w <= 6u ? margin : uvec4(0u);
 }
 
-// Store each edge inset in two-texel units. Zero in all four bytes is a full frame.
+// Store edge insets in complete 32x32 zones. Zero in all four bytes is a full frame.
 uint pack_margins(uvec4 margin) {
     return margin.x | (margin.y << 8u) | (margin.z << 16u) | (margin.w << 24u);
 }
@@ -906,14 +889,14 @@ void clear_workgroup_histogram(uint tid) {
     }
 }
 
-// Each packed margin counts two-texel quads from its own edge.
-uvec4 active_quad_bounds(uint bits) {
+// Each packed margin counts complete matrix zones from its own edge.
+uvec4 active_zone_bounds(uint bits) {
     uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 256u - margin.y, margin.z, 144u - margin.w);
+    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-bool metering_quad_inside_bounds(uvec2 quad, uvec4 bounds) {
-    return all(greaterThanEqual(quad, bounds.xz)) && all(lessThan(quad, bounds.yw));
+bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
+    return all(greaterThanEqual(zone, bounds.xz)) && all(lessThan(zone, bounds.yw));
 }
 
 void accumulate_workgroup_histogram(vec4 intensities) {
@@ -943,9 +926,6 @@ void merge_workgroup_histogram(uint tid) {
             atomicAdd(metered_histogram[bin], count);
         }
     }
-    if (tid == 0u) {
-        atomicMax(metered_max_rgb, smax_rgb);
-    }
 }
 
 // Each workgroup covers 32x32 texels of the 512x288 map for the global
@@ -956,6 +936,7 @@ void merge_workgroup_histogram(uint tid) {
 // Each of the 16x9 zones publishes the trimmed PQ mean and P90 minus P10
 // bin distance of its active samples. The spread is normalized by 63.
 const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_SAMPLE_COUNT = 16u * 16u;
 const uint MATRIX_ZONE_HISTOGRAM_SIZE = 64u;
 
 // Each bin packs the count in 9 low bits and the sum in 23 high bits.
@@ -1049,7 +1030,18 @@ uint percentile_target(uint sample_count, float percentile) {
     return max(uint(ceil(float(sample_count) * percentile)), 1u);
 }
 
-void publish_matrix_zone(uint tid, uint zone_index) {
+void publish_matrix_zone(uint tid, uint zone_index, bool keep_zone) {
+    uint trim = uint(floor(
+        float(MATRIX_ZONE_SAMPLE_COUNT) * MATRIX_ZONE_TRIM_PERCENTILE
+    ));
+    uint upper_target = MATRIX_ZONE_SAMPLE_COUNT - trim;
+    uint low_target = percentile_target(
+        MATRIX_ZONE_SAMPLE_COUNT, MATRIX_ZONE_LOW_PERCENTILE
+    );
+    uint high_target = percentile_target(
+        MATRIX_ZONE_SAMPLE_COUNT, MATRIX_ZONE_HIGH_PERCENTILE
+    );
+
     uint packed_value = 0u;
     uint sample_count = 0u;
     if (tid < MATRIX_ZONE_HISTOGRAM_SIZE) {
@@ -1073,12 +1065,6 @@ void publish_matrix_zone(uint tid, uint zone_index) {
         bank = 1u - bank;
     }
 
-    // In an edge zone only the retained part of the workgroup has samples.
-    uint total = zone_prefix[bank][MATRIX_ZONE_HISTOGRAM_SIZE - 1u];
-    uint trim = uint(floor(float(total) * MATRIX_ZONE_TRIM_PERCENTILE));
-    uint upper_target = total - trim;
-    uint low_target = percentile_target(total, MATRIX_ZONE_LOW_PERCENTILE);
-    uint high_target = percentile_target(total, MATRIX_ZONE_HIGH_PERCENTILE);
     if (tid < MATRIX_ZONE_HISTOGRAM_SIZE) {
         uint cumulative = zone_prefix[bank][tid];
         uint before = cumulative - sample_count;
@@ -1094,7 +1080,7 @@ void publish_matrix_zone(uint tid, uint zone_index) {
     barrier();
 
     if (tid == 0u) {
-        if (total == 0u) {
+        if (!keep_zone) {
             metered_zone_average[zone_index] = 0.0;
             metered_zone_spread[zone_index] = 0.0;
             return;
@@ -1126,8 +1112,9 @@ void hook() {
     barrier();
 
     accumulate_workgroup_peak(maxima);
-    uvec4 bounds = active_quad_bounds(metered_active_margins);
-    if (metering_quad_inside_bounds(gl_GlobalInvocationID.xy, bounds)) {
+    uvec4 bounds = active_zone_bounds(metered_active_margins);
+    bool keep_zone = metering_zone_inside_bounds(gl_WorkGroupID.xy, bounds);
+    if (keep_zone) {
         accumulate_workgroup_histogram(intensities);
         vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) /
                              MATRIX_METERING_SIZE;
@@ -1138,8 +1125,14 @@ void hook() {
     barrier();
 
     uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
-    merge_workgroup_histogram(tid);
-    publish_matrix_zone(tid, zone_index);
+    if (tid == 0u) {
+        atomicMax(metered_max_rgb, smax_rgb);
+    }
+    if (keep_zone) {
+        merge_workgroup_histogram(tid);
+    }
+    // All threads must reach the barriers, including those in excluded zones.
+    publish_matrix_zone(tid, zone_index, keep_zone);
 }
 
 //!HOOK OUTPUT
@@ -1177,8 +1170,6 @@ const float METERING_AVERAGE_TRIM_PERCENTILE = 0.05;
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
-// Each 32x32-texel matrix zone contains 16 two-texel quads per axis.
-const float MATRIX_ZONE_BOUNDS_SCALE = 1.0 / 16.0;
 const float METERING_MATRIX_WEIGHT_MIN = 0.50;
 const float METERING_MATRIX_WEIGHT_MAX = 0.75;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
@@ -1279,40 +1270,40 @@ uint pq_to_uint(float value) {
     return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
-// Each packed margin counts two-texel quads from its own edge.
-uvec4 active_quad_bounds(uint bits) {
+// Each packed margin counts complete matrix zones from its own edge.
+uvec4 active_zone_bounds(uint bits) {
     uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 256u - margin.y, margin.z, 144u - margin.w);
+    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-// Weight an adjacent zone by its retained area. A neighbor can be narrower
-// or shorter where the active picture cuts through the matrix grid.
-float matrix_zone_neighbor_difference(
-    uint index, float value, vec2 zone, vec2 extent, vec4 bounds
-) {
+float matrix_zone_neighbor_difference(uint index, float value, uvec4 bounds) {
+    uint x = index % MATRIX_ZONE_COLUMNS;
+    uint y = index / MATRIX_ZONE_COLUMNS;
     float difference = 0.0;
-    float weight = 0.0;
-    if (zone.x > bounds.x) {
-        float area = min(zone.x - bounds.x, 1.0) * extent.y;
-        difference += area * abs(value - metered_zone_average[index - 1u]);
-        weight += area;
+    uint count = 0u;
+
+    if (x > bounds.x) {
+        difference += abs(value - metered_zone_average[index - 1u]);
+        count++;
     }
-    if (zone.x + 1.0 < bounds.y) {
-        float area = min(bounds.y - (zone.x + 1.0), 1.0) * extent.y;
-        difference += area * abs(value - metered_zone_average[index + 1u]);
-        weight += area;
+    if (x + 1u < bounds.y) {
+        difference += abs(value - metered_zone_average[index + 1u]);
+        count++;
     }
-    if (zone.y > bounds.z) {
-        float area = min(zone.y - bounds.z, 1.0) * extent.x;
-        difference += area * abs(value - metered_zone_average[index - MATRIX_ZONE_COLUMNS]);
-        weight += area;
+    if (y > bounds.z) {
+        difference += abs(
+            value - metered_zone_average[index - MATRIX_ZONE_COLUMNS]
+        );
+        count++;
     }
-    if (zone.y + 1.0 < bounds.w) {
-        float area = min(bounds.w - (zone.y + 1.0), 1.0) * extent.x;
-        difference += area * abs(value - metered_zone_average[index + MATRIX_ZONE_COLUMNS]);
-        weight += area;
+    if (y + 1u < bounds.w) {
+        difference += abs(
+            value - metered_zone_average[index + MATRIX_ZONE_COLUMNS]
+        );
+        count++;
     }
-    return weight > 0.0 ? difference / weight : 0.0;
+
+    return difference / float(max(count, 1u));
 }
 
 float matrix_difference_confidence(float difference) {
@@ -1330,18 +1321,15 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
         return vec2(0.0);
     }
 
-    vec4 bounds = vec4(active_quad_bounds(metered_active_margins)) * MATRIX_ZONE_BOUNDS_SCALE;
-    vec2 zone = vec2(index % MATRIX_ZONE_COLUMNS, index / MATRIX_ZONE_COLUMNS);
-    vec2 lower = max(zone, bounds.xz);
-    vec2 upper = min(zone + 1.0, bounds.yw);
-    vec2 extent = upper - lower;
-    if (any(lessThanEqual(extent, vec2(0.0)))) {
+    uvec4 bounds = active_zone_bounds(metered_active_margins);
+    uvec2 zone = uvec2(index % MATRIX_ZONE_COLUMNS, index / MATRIX_ZONE_COLUMNS);
+    if (any(lessThan(zone, bounds.xz)) || any(greaterThanEqual(zone, bounds.yw))) {
         return vec2(0.0);
     }
 
     float zone_average = metered_zone_average[index];
     float zone_spread = metered_zone_spread[index];
-    vec2 position = (0.5 * (lower + upper) - bounds.xz) / (bounds.yw - bounds.xz);
+    vec2 position = (vec2(zone - bounds.xz) + 0.5) / vec2(bounds.yw - bounds.xz);
     vec2 centered = 2.0 * position - vec2(1.0);
     float center_emphasis = exp2(-2.0 * dot(centered, centered));
     float difference = abs(zone_average - reference_average);
@@ -1358,7 +1346,7 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
         zone_spread
     );
     float neighbor_difference = matrix_zone_neighbor_difference(
-        index, zone_average, zone, extent, bounds
+        index, zone_average, bounds
     );
     float coherence_reliability = 1.0 - 0.5 * smoothstep(
         METERING_MATRIX_COHERENCE_MIN,
@@ -1366,7 +1354,7 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
         neighbor_difference
     );
     float weight = spatial_weight * spread_reliability *
-                   coherence_reliability * extent.x * extent.y;
+                   coherence_reliability;
     return vec2(zone_average * weight, weight);
 }
 
@@ -3754,14 +3742,14 @@ vec4 exposed_metering_pq(vec4 codes) {
     return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), vec4(m2));
 }
 
-// Each packed margin counts two-texel quads from its own edge.
-uvec4 active_quad_bounds(uint bits) {
+// Each packed margin counts complete matrix zones from its own edge.
+uvec4 active_zone_bounds(uint bits) {
     uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 256u - margin.y, margin.z, 144u - margin.w);
+    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-bool metering_quad_inside_bounds(uvec2 quad, uvec4 bounds) {
-    return all(greaterThanEqual(quad, bounds.xz)) && all(lessThan(quad, bounds.yw));
+bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
+    return all(greaterThanEqual(zone, bounds.xz)) && all(lessThan(zone, bounds.yw));
 }
 
 void accumulate_preview_histogram() {
@@ -3771,9 +3759,9 @@ void accumulate_preview_histogram() {
     }
     barrier();
 
-    // Use the same complete quads as the unexposed histogram.
-    uvec4 bounds = active_quad_bounds(metered_active_margins);
-    if (metering_quad_inside_bounds(gl_GlobalInvocationID.xy, bounds)) {
+    // Use the same complete zones as the unexposed histogram.
+    uvec4 bounds = active_zone_bounds(metered_active_margins);
+    if (metering_zone_inside_bounds(gl_WorkGroupID.xy, bounds)) {
         // Each lane gathers four distinct texels from the 512x288 map.
         ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 2;
         vec4 codes = METERING_mul * textureGather(
@@ -4833,8 +4821,6 @@ const float PREVIEW_VECTORSCOPE_AB_RANGE = 0.36;
 const float PREVIEW_VECTORSCOPE_COLOR_SCALE = 65535.0;
 
 const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
-// Each matrix zone contains 16 two-texel quads per axis.
-const float MATRIX_ZONE_BOUNDS_SCALE = 1.0 / 16.0;
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
 const float PREVIEW_ZONE_WEIGHT_MAX = 4.0;
 
@@ -4875,13 +4861,13 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
     return vec4(mix(vec3(0.04), vec3(1.0), stripe), 0.80);
 }
 
-// Each packed margin counts two-texel quads from its own edge.
-uvec4 active_quad_bounds(uint bits) {
+// Each packed margin counts complete matrix zones from its own edge.
+uvec4 active_zone_bounds(uint bits) {
     uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 256u - margin.y, margin.z, 144u - margin.w);
+    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-vec4 draw_matrix_metering(vec2 position, vec4 bounds, bool inside) {
+vec4 draw_matrix_metering(vec2 position) {
     vec2 matrix_size = vec2(PREVIEW_MATRIX_SIZE);
     vec2 clamped_position = clamp(
         position,
@@ -4902,7 +4888,6 @@ vec4 draw_matrix_metering(vec2 position, vec4 bounds, bool inside) {
     vec2 edge_distance = min(cell_position, 1.0 - cell_position) *
                          cell_size;
 
-    // The statistics pass weights the part of the zone inside the picture.
     float zone_weight = metered_zone_preview_weight[index];
     float relative_weight = clamp(
         zone_weight / PREVIEW_ZONE_WEIGHT_MAX,
@@ -4915,7 +4900,7 @@ vec4 draw_matrix_metering(vec2 position, vec4 bounds, bool inside) {
         metered_matrix_blend
     );
 
-    if (!inside || zone_weight <= 0.0) {
+    if (zone_weight <= 0.0) {
         return draw_excluded_matrix_zone(
             clamped_position,
             oriented_size,
@@ -4923,11 +4908,10 @@ vec4 draw_matrix_metering(vec2 position, vec4 bounds, bool inside) {
         );
     }
 
-    // Center the outline on the part of the cell used for metering.
-    vec2 lower = max(vec2(zone), bounds.xz);
-    vec2 upper = min(vec2(zone) + 1.0, bounds.yw);
-    vec2 frame_half_extent = 0.15 * (upper - lower) * cell_size;
-    vec2 center_offset = abs(clamped_position * matrix_size - 0.5 * (lower + upper)) * cell_size;
+    // Draw a centered outline at 30% of the cell size; clip each side
+    // to the rectangle span so neighboring outlines remain separate.
+    vec2 frame_half_extent = 0.15 * cell_size;
+    vec2 center_offset = abs(cell_position - 0.5) * cell_size;
     vec2 perimeter_distance = abs(center_offset - frame_half_extent);
     bool on_vertical_side = perimeter_distance.x < 1.0 &&
                             center_offset.y <= frame_half_extent.y;
@@ -5272,7 +5256,7 @@ vec4 render_metering_preview() {
     vec4 color = HOOKED_tex(HOOKED_pos);
     vec2 px = HOOKED_pos * HOOKED_size;
     vec2 mp = preview_metering_position(HOOKED_pos);
-    vec4 bounds = vec4(active_quad_bounds(metered_active_margins)) * MATRIX_ZONE_BOUNDS_SCALE;
+    vec4 bounds = vec4(active_zone_bounds(metered_active_margins));
     vec2 matrix_position = mp * vec2(PREVIEW_MATRIX_SIZE);
     bool inside = all(greaterThanEqual(matrix_position, bounds.xz)) &&
                   all(lessThan(matrix_position, bounds.yw));
@@ -5280,7 +5264,7 @@ vec4 render_metering_preview() {
         color.rgb = composite_preview_layer(color.rgb, draw_highlights(METERING_tex(mp).x));
     }
     if (enable_metering > 1u) {
-        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp, bounds, inside));
+        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
     color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
     color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
