@@ -5039,7 +5039,7 @@ vec4 draw_histogram(vec2 px) {
         tint = vec3(0.10);
     }
 
-    if (level <= current_height) {
+    if (current_height > 0.0 && level <= current_height) {
         tint = vec3(0.12, 0.72, 0.92);
     }
 
