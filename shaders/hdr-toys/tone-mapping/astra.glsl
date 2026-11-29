@@ -1668,7 +1668,8 @@ vec4 dsm_observation(uint role) {
         matrix_valid ? metered_matrix_average : 0.5
     ) - 0.5) * 10.0;
     // Impute a missing matrix average with the histogram average plus a
-    // calibrated offset in scaled feature units, before rotating all axes.
+    // calibrated offset in scaled feature units. The rotation mixes all four
+    // inputs, so substituting zero would skew the other axes too.
     if (!matrix_valid) {
         observation.w = observation.x + DSM_MATRIX_IMPUTATION_Z;
     }
@@ -2162,6 +2163,8 @@ bool measured_metering_enabled() {
            (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
 }
 
+// mpv's gpu-next supplies static and dynamic HDR metadata as shader parameters.
+// [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
 MeteringMetrics resolve_metering_metrics(bool use_measured) {
     MeteringMetrics metrics;
     if (use_measured) {
@@ -2229,8 +2232,11 @@ MeteringMetrics resolve_metering_metrics(bool use_measured) {
         metrics.average = pq_average;
     } else if (scene_average > 0.0) {
         metrics.average = metadata_nits_to_pq(scene_average);
+    // MaxFALL is the highest frame average across the title. Using it as the
+    // exposure anchor can darken dimmer scenes. Uncomment for a static fallback.
+    // } else if (max_fall > 0.0) {
+    //     metrics.average = metadata_nits_to_pq(max_fall);
     } else {
-        // MaxFALL describes the brightest frame average across the title.
         metrics.average = 0.0;
     }
 
@@ -2251,6 +2257,8 @@ float calculate_content_white_exposure(MeteringMetrics metrics) {
 
     // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
     // peak, with all three quantities expressed in neutral J lightness.
+    // The median cap keeps bright highlights from setting content white
+    // too high relative to the midtones.
     float median_j = I_to_J(iz_eotf_inv(median));
     float maximum_j = I_to_J(iz_eotf_inv(pw));
     float content_white_j = min(
@@ -4668,6 +4676,10 @@ vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
 // darkening, smooth its attenuation, and apply the local contrast gain
 // before compressing chroma against the gamut boundary.
 // [BT.2408: Guidance for operational practices in HDR television production](https://www.itu.int/pub/R-REP-BT.2408)
+//
+// For the perceptual meaning of saturation and vividness in Jzazbz, see
+// [A Colour Appearance Model based on Jzazbz](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
+// [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
 vec2 chroma_correction(vec2 ab, float l1, float l2) {
     float ratio_min = min(l1, l2) / max(max(l1, l2), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
