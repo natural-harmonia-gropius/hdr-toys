@@ -4784,6 +4784,7 @@ const float SCALE = 4.0;
 const float LINE_H = CHAR_H + 2.0;
 const float GAP = 6.0 * SCALE;
 const vec4 PREVIEW_PANEL_BACKGROUND = vec4(0.0, 0.0, 0.0, 0.9);
+const vec3 PREVIEW_REFERENCE_COLOR = vec3(1.0, 0.78, 0.12);
 
 // Cyan bars show the exposed frame distribution with logarithmic height.
 // The yellow curve plots the neutral LUT in PQ, with exposed input on
@@ -5013,7 +5014,7 @@ vec4 draw_histogram(vec2 px) {
     }
 
     if (abs(level - pq_output) <= 1.5 / plot_span) {
-        tint = vec3(1.0, 0.78, 0.12);
+        tint = PREVIEW_REFERENCE_COLOR;
     }
 
     if (preview_cut_marker(local)) {
@@ -5075,7 +5076,7 @@ vec3 draw_skin_tone_reference(vec2 plane, float line_width) {
         : vec3(0.0);
     if ((inside_radius && hue_edge_distance < line_width) ||
         (inside_hue && radius_edge_distance < line_width)) {
-        tint = max(tint, vec3(0.62, 0.28, 0.07));
+        tint = max(tint, PREVIEW_REFERENCE_COLOR);
     }
 
     float center_hue = 0.5 * (hue_range.x + hue_range.y);
@@ -5085,7 +5086,7 @@ vec3 draw_skin_tone_reference(vec2 plane, float line_width) {
     bool center_dash = fract(pixel_radius / 8.0) < 0.5;
     if (radius <= 1.0 && center_dash &&
         center_distance < line_width) {
-        tint = max(tint, vec3(0.82, 0.46, 0.12));
+        tint = max(tint, PREVIEW_REFERENCE_COLOR);
     }
 
     return tint;
