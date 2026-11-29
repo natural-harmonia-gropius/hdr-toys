@@ -3946,7 +3946,10 @@ void hook() {
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
     for (int i = int(gl_LocalInvocationIndex); i < DETAIL_TILE * DETAIL_TILE; i += 256) {
         ivec2 p = origin + ivec2(i % DETAIL_TILE, i / DETAIL_TILE);
-        guide_tile[i] = guide_lightness(clamp(p, ivec2(0), size - 1));
+        // -1 is outside the range kernel of every valid Jhk. A pair with
+        // a missing neighbor then has zero weight in both sums.
+        bool inside = all(lessThan(uvec2(p), uvec2(size)));
+        guide_tile[i] = inside ? guide_lightness(p) : -1.0;
     }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
