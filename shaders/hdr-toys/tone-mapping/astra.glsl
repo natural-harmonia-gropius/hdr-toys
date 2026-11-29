@@ -4702,7 +4702,13 @@ float prepare_metric_row(uint row, int count, int metering) {
         preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
         preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
         preview_metrics_glyphs[cursor++] = FONT_COLON;
-        cursor = write_metric_number(cursor, metrics_row_value(entry.value));
+        // The selected average uses raw PQ zero for a missing measurement.
+        if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
+            preview_metrics_glyphs[cursor++] = FONT_MINUS;
+            preview_metrics_glyphs[cursor++] = FONT_MINUS;
+        } else {
+            cursor = write_metric_number(cursor, metrics_row_value(entry.value));
+        }
     }
 
     float width = float(cursor - start) * (CHAR_W + SPACING);
