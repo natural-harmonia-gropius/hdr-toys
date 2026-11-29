@@ -4852,20 +4852,26 @@ vec4 draw_highlights(float value) {
     return vec4(matches, opacity);
 }
 
+// Area of one output pixel inside a rectangle centered at the origin.
+float zone_rectangle_coverage(vec2 offset_px, vec2 half_extent_px) {
+    vec2 overlap = max(min(offset_px + 0.5, half_extent_px) -
+                       max(offset_px - 0.5, -half_extent_px), 0.0);
+    return overlap.x * overlap.y;
+}
+
 // Stripe zones that contribute zero weight. The caller draws weighted
 // zones as outlines, blue below the histogram mean and orange above it.
-vec4 draw_excluded_matrix_zone(vec2 position, vec2 size, vec2 edge_distance) {
-    if (min(edge_distance.x, edge_distance.y) < 1.0) {
-        return vec4(vec3(0.82), 0.55);
-    }
-
-    vec2 oriented_px = position * size;
-    float phase = fract((oriented_px.x + oriented_px.y) / 16.0);
+vec4 draw_excluded_matrix_zone(vec2 position, vec2 offset_px, vec2 cell_size_px) {
+    float interior = zone_rectangle_coverage(offset_px, 0.5 * cell_size_px - preview_scale());
+    float phase = fract((position.x + position.y) / 16.0);
     // One output pixel perpendicular to the stripe.
     float aa = 1.0 / (11.3137085 * preview_scale());
     float stripe = smoothstep(0.5 - aa, 0.5 + aa, phase) *
                    (1.0 - smoothstep(1.0 - aa, 1.0, phase));
-    return vec4(mix(vec3(0.04), vec3(1.0), stripe), 0.80);
+    float stripe_gray = mix(0.04, 1.0, stripe);
+    float alpha = mix(0.55, 0.80, interior);
+    float gray = mix(0.82 * 0.55, stripe_gray * 0.80, interior) / alpha;
+    return vec4(vec3(gray), alpha);
 }
 
 // Each packed margin counts complete matrix zones from its own edge.
@@ -4874,7 +4880,7 @@ uvec4 active_zone_bounds(uint bits) {
     return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
 }
 
-vec4 draw_matrix_metering(vec2 position, vec2 layout_size) {
+vec4 draw_matrix_metering(vec2 position) {
     vec2 matrix_size = vec2(PREVIEW_MATRIX_SIZE);
     vec2 clamped_position = clamp(
         position,
@@ -4887,11 +4893,10 @@ vec4 draw_matrix_metering(vec2 position, vec2 layout_size) {
     );
     uint index = zone.y * PREVIEW_MATRIX_SIZE.x + zone.x;
 
-    vec2 oriented_size = layout_size.y > layout_size.x ? layout_size.yx : layout_size;
+    vec2 oriented_size = HOOKED_size.y > HOOKED_size.x ? HOOKED_size.yx : HOOKED_size;
     vec2 cell_position = fract(clamped_position * matrix_size);
-    vec2 cell_size = oriented_size / matrix_size;
-    vec2 edge_distance = min(cell_position, 1.0 - cell_position) *
-                         cell_size;
+    vec2 cell_size_px = oriented_size / matrix_size;
+    vec2 offset_px = (cell_position - 0.5) * cell_size_px;
 
     float zone_weight = metered_zone_preview_weight[index];
     float relative_weight = clamp(
@@ -4907,22 +4912,18 @@ vec4 draw_matrix_metering(vec2 position, vec2 layout_size) {
 
     if (zone_weight <= 0.0) {
         return draw_excluded_matrix_zone(
-            clamped_position,
-            oriented_size,
-            edge_distance
+            clamped_position * oriented_size / preview_scale(),
+            offset_px,
+            cell_size_px
         );
     }
 
-    // Draw a centered outline at 30% of the cell size; clip each side
-    // to the rectangle span so neighboring outlines remain separate.
-    vec2 frame_half_extent = 0.15 * cell_size;
-    vec2 center_offset = abs(cell_position - 0.5) * cell_size;
-    vec2 perimeter_distance = abs(center_offset - frame_half_extent);
-    bool on_vertical_side = perimeter_distance.x < 1.0 &&
-                            center_offset.y <= frame_half_extent.y;
-    bool on_horizontal_side = perimeter_distance.y < 1.0 &&
-                              center_offset.x <= frame_half_extent.x;
-    if (!on_vertical_side && !on_horizontal_side) {
+    // Center the two-layout-unit stroke on a rectangle spanning 30% of the cell.
+    vec2 half_extent_px = 0.15 * cell_size_px;
+    float half_stroke_px = preview_scale();
+    float coverage = zone_rectangle_coverage(offset_px, half_extent_px + half_stroke_px) -
+                     zone_rectangle_coverage(offset_px, half_extent_px - half_stroke_px);
+    if (coverage <= 0.0) {
         return vec4(0.0);
     }
 
@@ -4943,7 +4944,7 @@ vec4 draw_matrix_metering(vec2 position, vec2 layout_size) {
     );
     float opacity = mix(0.40, 0.72, relative_weight) *
                     blend_visibility;
-    return vec4(tint, opacity);
+    return vec4(tint, opacity * coverage);
 }
 
 // Filter layout-space distances over one output pixel.
@@ -5261,7 +5262,7 @@ vec4 render_metering_preview() {
         color.rgb = composite_preview_layer(color.rgb, draw_highlights(METERING_tex(mp).x));
     }
     if (enable_metering > 1u) {
-        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp, layout_size));
+        color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
     color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
     color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
