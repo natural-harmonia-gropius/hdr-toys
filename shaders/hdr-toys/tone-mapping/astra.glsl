@@ -932,6 +932,7 @@ const float METERING_AVERAGE_TRIM_PERCENTILE = 0.05;
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
+const uvec4 FULL_ZONE_BOUNDS = uvec4(0u, MATRIX_ZONE_COLUMNS, 0u, MATRIX_ZONE_ROWS);
 const float METERING_MATRIX_WEIGHT_MIN = 0.50;
 const float METERING_MATRIX_WEIGHT_MAX = 0.75;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
@@ -1133,7 +1134,6 @@ bool measured_metering_enabled() {
 }
 
 void update_active_region(uvec4 candidate) {
-    const uvec4 full = uvec4(0u, 16u, 0u, 9u);
     uint role = measured_metering_enabled() ? 1u : 0u;
     uvec2 size = uvec2(HOOKED_size);
     const float pts_epsilon = 1e-6;
@@ -1152,7 +1152,7 @@ void update_active_region(uvec4 candidate) {
         region_interval = elapsed;
     }
     if (history_restarted) {
-        region_accepted = pack_bounds(full);
+        region_accepted = pack_bounds(FULL_ZONE_BOUNDS);
         region_candidate = region_accepted;
         region_since = PTS;
     }
@@ -1546,7 +1546,7 @@ void reduce_metering_statistics() {
     prepare_matrix_active_region(tid);
 
     // The accepted bounds select the histogram. The RGB peak stays full-frame.
-    if (any(notEqual(matrix_active_bounds, uvec4(0u, 16u, 0u, 9u)))) {
+    if (any(notEqual(matrix_active_bounds, FULL_ZONE_BOUNDS))) {
         counts = active_histogram_block(counts, first / 2u, matrix_active_bounds);
         reduce_histogram_average(tid, first, counts);
     }
@@ -1578,6 +1578,7 @@ void hook() { reduce_metering_statistics(); }
 // precision times mean as information. Isotropic observation noise
 // stays diagonal under the rotation. The empirical prior was calibrated
 // on the first half of one film.
+const float TAU = 6.283185307179586;
 const uint DSM_CAPACITY = 32u;
 const float DSM_SIGMA_SQUARED = 0.0625;
 // Diffusion scale in the rotated observation coordinates; independent of
@@ -1706,7 +1707,7 @@ void dsm_prepare() {
     }
     dsm_z = dsm_observation(role);
     dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
-        vec4(log(6.283185307179586 * DSM_OUTLIER_VARIANCE)) +
+        vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
         dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
     );
     vec4 a = 1.0 / (1.0 + dsm_z * dsm_z / DSM_DIFFUSION_SCALE_SQUARED);
@@ -1735,7 +1736,7 @@ float dsm_predictive(vec4 prec, vec4 information) {
     vec4 variance = DSM_SIGMA_SQUARED + 1.0 / prec;
     vec4 residual = dsm_z - information / prec;
     float normal = -0.5 * dot(vec4(1.0),
-        log(6.283185307179586 * variance) + residual * residual / variance
+        log(TAU * variance) + residual * residual / variance
     ) + log(1.0 - DSM_CONTAMINATION);
     return dsm_log_add_exp(normal, dsm_log_outlier);
 }
@@ -1746,12 +1747,12 @@ float dsm_prior_log_normal(vec4 w, out bool core) {
     vec4 core_variance = 1.0 / DSM_PRIOR_PRECISION + DSM_SIGMA_SQUARED;
     vec4 core_residual = w - DSM_PRIOR_INFORMATION / DSM_PRIOR_PRECISION;
     float log_core = log(1.0 - DSM_PRIOR_BROAD_WEIGHT) - 0.5 * dot(vec4(1.0),
-        log(6.283185307179586 * core_variance) +
+        log(TAU * core_variance) +
         core_residual * core_residual / core_variance
     );
     float broad_variance = DSM_PRIOR_BROAD_VARIANCE + DSM_SIGMA_SQUARED;
     float log_broad = log(DSM_PRIOR_BROAD_WEIGHT) - 0.5 * dot(vec4(1.0),
-        vec4(log(6.283185307179586 * broad_variance)) +
+        vec4(log(TAU * broad_variance)) +
         w * w / broad_variance
     );
     core = log_core >= log_broad;
@@ -1985,6 +1986,9 @@ void hook() {
 // constraint and retain half of the highlight headroom when limiting darkening.
 const float AUTO_EXPOSURE_WHITE_CONSTRAINT = 0.25;
 const float AUTO_EXPOSURE_HEADROOM_RETENTION = 0.5;
+
+// Matches the declared range of exposure_value and exposure_value_offset.
+const float EXPOSURE_EV_LIMIT = 64.0;
 
 // Shared minimum time constant for the exposure integrator and curve LUT ramp.
 const float TEMPORAL_MIN_TIME_CONSTANT = 1.0 / 240.0;
@@ -2490,10 +2494,12 @@ ExposureDecision protect_auto_exposure(
     // gone after the first dispatch updated the filter, so latch the result.
     if (exposure_protection_valid > 0u && step.repeated_pts) {
         bool protected_frame = exposure_protection_run > 0u;
-        float display_ev = protected_frame ? clamp(target, -64.0, 64.0) : step.filtered_ev;
+        float display_ev = protected_frame
+            ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT)
+            : step.filtered_ev;
         return ExposureDecision(display_ev, protected_frame);
     }
-    target = clamp(target, -64.0, 64.0);
+    target = clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT);
     // Compare the target with the exposure the filter held before this
     // frame's WoLF update. The post-step value depends on the residual-
     // dependent gain and on the cut direction, so it under-reports a jump
@@ -2590,7 +2596,7 @@ float update_exposure_wolf_gain(float delta_time, float time_scale, float residu
 
 ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputSceneResponse scene) {
     // Clamp EV to the declared range; use neutral EV for a non-finite target.
-    target = finite_float(target) ? clamp(target, -64.0, 64.0) : 0.0;
+    target = finite_float(target) ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
     // Discard non-finite exposure history or timestamps.
     if (exposure_temporal_valid > 0u &&
         (!finite_float(exposure_temporal_ev) ||
@@ -2791,8 +2797,8 @@ void update_metering_metadata() {
     // does not enter automatic-exposure history. Bound the combined exposure.
     float final_ev = clamp(
         exposure.display_ev + exposure_value_offset,
-        -64.0,
-        64.0
+        -EXPOSURE_EV_LIMIT,
+        EXPOSURE_EV_LIMIT
     );
     exposure_scale = exp2(final_ev);
     ExposedPQRange endpoints = expose_curve_endpoints(
@@ -3407,6 +3413,7 @@ const float AB_RATIO_SCALE = 0.25;
 const float A_RATIO_LIMIT = 2.5;
 const float B_RATIO_LIMIT = 3.0;
 
+const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
@@ -3530,7 +3537,7 @@ void hook() {
         position.y > BOUNDARY_LIGHTNESS_INTERVALS) {
         return;
     }
-    float hue = 6.283185307179586 * float(position.x) /
+    float hue = TAU * float(position.x) /
                 float(BOUNDARY_HUE_INTERVALS);
     vec2 direction = vec2(cos(hue), sin(hue));
 
@@ -4178,16 +4185,23 @@ const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int RGB_TO_LAB_ROW = 0;
 
+// SMPTE ST 2084 (PQ).
+const float m1 = 2610.0 / 4096.0 / 4.0;
+const float m2 = 2523.0 / 4096.0 * 128.0;
+const float c1 = 3424.0 / 4096.0;
+const float c2 = 2413.0 / 4096.0 * 32.0;
+const float c3 = 2392.0 / 4096.0 * 32.0;
+const float pw = 10000.0;
+
 // Map exposed, reference-white-relative RGB to normalized PQ LUT coordinates.
 vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
-    vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, 10000.0) : 0.0,
-                    exposed_rgb.g > 0.0 ? min(exposed_rgb.g, 10000.0) : 0.0,
-                    exposed_rgb.b > 0.0 ? min(exposed_rgb.b, 10000.0) : 0.0);
+    vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, pw) : 0.0,
+                    exposed_rgb.g > 0.0 ? min(exposed_rgb.g, pw) : 0.0,
+                    exposed_rgb.b > 0.0 ? min(exposed_rgb.b, pw) : 0.0);
     float peak = max(max(rgb.r, rgb.g), rgb.b);
-    rgb *= min(reference_white / 10000.0, 1.0 / max(peak, 1e-6));
-    vec3 t = pow(rgb, vec3(2610.0 / 16384.0));
-    return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * t) /
-               (1.0 + (2392.0 / 128.0) * t), vec3(2523.0 / 32.0));
+    rgb *= min(reference_white / pw, 1.0 / max(peak, 1e-6));
+    vec3 t = pow(rgb, vec3(m1));
+    return pow((c1 + c2 * t) / (1.0 + c3 * t), vec3(m2));
 }
 
 // The guide interpolates R and B in two adjacent G slices of the forward LUT.
@@ -4252,6 +4266,7 @@ float guide_lightness(ivec2 pixel) {
 
 const int DETAIL_RADIUS = 9;
 const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
+const float DETAIL_RANGE_SCALE = 0.12;
 shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
 
 // Accumulate curvature from opposite sides. A straight ramp cancels, a
@@ -4294,7 +4309,7 @@ void hook() {
         imageStore(out_image, p, vec4(j, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / max(0.12 * (output_max_j + j), 1e-5);
+    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4337,6 +4352,7 @@ const int CURVE_SIZE = 1024;
 const int RGB_TO_LAB_LUT = 0;
 const int LAB_TO_RGB_LUT = 1;
 
+const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
@@ -4608,7 +4624,7 @@ bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
 }
 
 float sample_chroma_boundary(vec2 ab, float lightness) {
-    float hue = fract(atan(ab.y, ab.x) / 6.283185307179586 + 1.0);
+    float hue = fract(atan(ab.y, ab.x) / TAU + 1.0);
     ivec2 last_texel = ivec2(BOUNDARY_HUE_INTERVALS, BOUNDARY_LIGHTNESS_INTERVALS);
     vec2 position = vec2(hue, encode_output_lightness(lightness)) * vec2(last_texel);
     // The duplicated hue-zero column preserves interpolation across the seam.
@@ -4697,6 +4713,8 @@ float highlight_detail_weight(float j) {
     return detail_recovery * shoulder;
 }
 
+const float DETAIL_RANGE_SCALE = 0.12;
+
 float sample_highlight_band(float j) {
     // Joint bilinear upsampling. A thin feature without a matching guide
     // sample gets proportionally less correction. Gather order is 01,11,10,00.
@@ -4709,7 +4727,7 @@ float sample_highlight_band(float j) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - j) / max(0.12 * (output_max_j + j), 1e-5);
+    vec4 distance = (guide - j) / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
