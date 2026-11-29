@@ -5182,27 +5182,37 @@ vec4 draw_vectorscope(vec2 px) {
     return preview_plot_color(base, max(trace, PREVIEW_REFERENCE_COLOR), dash);
 }
 
-bool glyph_pixel(uint glyph, vec2 p) {
-    if (p.x < 0.0 || p.x >= CHAR_W || p.y < 0.0 || p.y >= CHAR_H) return false;
-    uint bit = uint(p.y) * 3u + uint(p.x);
-    return (glyph & (1u << bit)) != 0u;
-}
-
 const int PREVIEW_METRICS_CHARACTERS =
     preview_metrics_glyphs.length() / preview_metrics_widths.length();
 
-vec4 draw_metrics_row(int row, vec2 origin, vec2 px) {
-    vec2 local = (px - origin) / SCALE;
-    if (local.x < 0.0 || local.x >= preview_metrics_widths[row] ||
-        local.y < 0.0 || local.y >= CHAR_H) {
-        return vec4(0.0);
+// Integrate the lit bitmap cells inside one output pixel, in font coordinates.
+float metrics_text_coverage(vec2 position, int row_count) {
+    const int advance = int(CHAR_W + SPACING);
+    const int stride = int(LINE_H);
+    float pixel_size = 1.0 / (SCALE * preview_scale());
+    vec2 lo = position - 0.5 * pixel_size;
+    vec2 hi = position + 0.5 * pixel_size;
+    ivec2 first = max(ivec2(floor(lo)), ivec2(0));
+    ivec2 end = ivec2(ceil(hi));
+    float area = 0.0;
+    for (int y = first.y; y < min(end.y, row_count * stride); y++) {
+        int glyph_y = y % stride;
+        if (glyph_y >= int(CHAR_H)) continue;
+        int row = y / stride;
+        int row_end = min(end.x, int(preview_metrics_widths[row]));
+        float height = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+        for (int x = first.x; x < row_end; x++) {
+            int glyph_x = x % advance;
+            if (glyph_x >= int(CHAR_W)) continue;
+            uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + x / advance];
+            uint bit = uint(glyph_y * int(CHAR_W) + glyph_x);
+            if ((glyph & (1u << bit)) != 0u) {
+                float width = min(hi.x, float(x + 1)) - max(lo.x, float(x));
+                area += width * height;
+            }
+        }
     }
-
-    float advance = CHAR_W + SPACING;
-    int character = int(floor(local.x / advance));
-    uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + character];
-    vec2 position = vec2(mod(local.x, advance), local.y);
-    return glyph_pixel(glyph, position) ? vec4(1.0) : vec4(0.0);
+    return clamp(area / (pixel_size * pixel_size), 0.0, 1.0);
 }
 
 vec4 draw_metrics_panel(vec2 px, float layout_height) {
@@ -5221,19 +5231,8 @@ vec4 draw_metrics_panel(vec2 px, float layout_height) {
         return vec4(0.0);
     }
 
-    vec4 r = PREVIEW_PANEL_BACKGROUND;
-    float row_stride = LINE_H * SCALE;
-    int row = int(floor((px.y - o0.y) / row_stride));
-
-    if (row >= 0 && row < row_count) {
-        vec2 origin = o0 + vec2(0.0, float(row) * row_stride);
-        r = max(
-            r,
-            draw_metrics_row(row, origin, px)
-        );
-    }
-
-    return r;
+    float coverage = metrics_text_coverage((px - o0) / SCALE, row_count);
+    return preview_plot_color(PREVIEW_PANEL_BACKGROUND, vec3(1.0), coverage);
 }
 
 vec3 composite_preview_layer(vec3 color, vec4 layer) {
