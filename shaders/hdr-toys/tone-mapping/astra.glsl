@@ -3727,17 +3727,17 @@ uint vectorscope_bin(vec2 ab) {
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
 
-float exposed_metering_pq(float code, float exposure_to_m1) {
+vec4 exposed_metering_pq(vec4 codes) {
     if (exposure_scale == 1.0) {
-        return code;
+        return codes;
     }
 
     // Apply the gain to (luminance / 10000)^m1, the common intermediate
     // of PQ decoding and encoding. Saturate at the PQ peak.
-    float t = pow(code, 1.0 / m2);
-    float light_to_m1 = max(t - c1, 0.0) / (c2 - c3 * t);
-    float exposed = min(light_to_m1 * exposure_to_m1, 1.0);
-    return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), m2);
+    vec4 t = pow(codes, vec4(1.0 / m2));
+    vec4 light_to_m1 = max(t - c1, 0.0) / (c2 - c3 * t);
+    vec4 exposed = min(light_to_m1 * pow(exposure_scale, m1), 1.0);
+    return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), vec4(m2));
 }
 
 uvec4 unpack_bounds(uint bits) {
@@ -3756,22 +3756,26 @@ void accumulate_preview_histogram() {
     }
     barrier();
 
-    // Each lane visits a disjoint 2x2 block of the 512x288 metering map.
-    ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 2;
-    uvec2 zone = uvec2(origin) / 32u;
-    bool active_zone = zone_inside_bounds(zone, unpack_bounds(metered_active_bounds));
-    float exposure_to_m1 = pow(exposure_scale, m1);
-    for (int y = 0; active_zone && y < 2; y++) {
-        for (int x = 0; x < 2; x++) {
-            ivec2 position = origin + ivec2(x, y);
-            float code = METERING_mul * texelFetch(METERING_raw, position, 0).x;
-            float exposed = exposed_metering_pq(
-                sanitize_bounded(code, 0.0, 1.0), exposure_to_m1
-            );
-            uint bin = min(uint(exposed * float(PREVIEW_HISTOGRAM_SIZE)),
-                           PREVIEW_HISTOGRAM_SIZE - 1u);
-            atomicAdd(local_histogram[bin], 1u);
-        }
+    // Each group covers one 32x32 zone. Keep both barriers unconditional.
+    uvec4 bounds = unpack_bounds(metered_active_bounds);
+    if (zone_inside_bounds(gl_WorkGroupID.xy, bounds)) {
+        // Each lane gathers four distinct texels from the 512x288 map.
+        ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 2;
+        vec4 codes = METERING_mul * textureGather(
+            METERING_raw, (vec2(origin) + 1.0) * METERING_pt, 0
+        );
+        codes = vec4(
+            sanitize_bounded(codes.xy, 0.0, 1.0),
+            sanitize_bounded(codes.zw, 0.0, 1.0)
+        );
+        uvec4 bins = min(
+            uvec4(exposed_metering_pq(codes) * float(PREVIEW_HISTOGRAM_SIZE)),
+            uvec4(PREVIEW_HISTOGRAM_SIZE - 1u)
+        );
+        atomicAdd(local_histogram[bins.x], 1u);
+        atomicAdd(local_histogram[bins.y], 1u);
+        atomicAdd(local_histogram[bins.z], 1u);
+        atomicAdd(local_histogram[bins.w], 1u);
     }
     barrier();
 
