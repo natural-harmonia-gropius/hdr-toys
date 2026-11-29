@@ -4742,13 +4742,12 @@ void prepare_preview_metrics(uint index) {
 }
 
 void hook() {
-    uint index = gl_GlobalInvocationID.x;
+    // One 256-lane workgroup covers the entire plot.
+    uint index = gl_LocalInvocationIndex;
     if (index < PREVIEW_HISTOGRAM_SIZE) {
         prepare_preview_histogram_bin(index);
     }
-    if (index < PREVIEW_HISTOGRAM_COLUMN_COUNT) {
-        prepare_preview_curve_column(index);
-    }
+    prepare_preview_curve_column(index);
     prepare_preview_metrics(index);
 }
 
