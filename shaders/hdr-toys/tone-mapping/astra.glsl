@@ -4921,9 +4921,17 @@ vec4 draw_matrix_metering(vec2 position) {
     return vec4(tint, opacity);
 }
 
-// Empty plot pixels show the panel background. All plotted marks are opaque.
-vec4 preview_plot_color(vec3 tint) {
-    return any(greaterThan(tint, vec3(0.0))) ? vec4(tint, 1.0) : PREVIEW_PANEL_BACKGROUND;
+// The stroke edge spans one display pixel, centered on its geometric boundary.
+float stroke_coverage(float signed_distance_px) {
+    return clamp(0.5 - signed_distance_px, 0.0, 1.0);
+}
+
+vec4 preview_plot_color(vec3 tint, vec3 stroke, float coverage) {
+    vec4 base = any(greaterThan(tint, vec3(0.0))) ? vec4(tint, 1.0) : PREVIEW_PANEL_BACKGROUND;
+    // The only translucent base is black. Blend in premultiplied RGB, then
+    // return straight RGB for composite_preview_layer.
+    vec4 layer = mix(base, vec4(stroke, 1.0), coverage);
+    return vec4(layer.rgb / layer.a, layer.a);
 }
 
 bool outside_panel_bounds(vec2 position, vec2 lower_bound, vec2 upper_bound) {
@@ -4975,6 +4983,24 @@ bool preview_cut_marker(vec2 local) {
            ));
 }
 
+float preview_curve_coverage(uint column, float row, float plot_span) {
+    // A 1.5 px half-width plus the 0.5 px filter reaches two columns.
+    uint first = uint(max(int(column) - 2, 0));
+    uint last = min(column + 2u, uint(plot_span));
+    float y = preview_histogram_curve[first] * plot_span;
+    float distance_sq = 4.0;
+    for (uint i = first; i < last; i++) {
+        float next_y = preview_histogram_curve[i + 1u] * plot_span;
+        vec2 segment = vec2(1.0, next_y - y);
+        vec2 offset = vec2(float(column) - float(i), row - y);
+        float along = clamp(dot(offset, segment) / dot(segment, segment), 0.0, 1.0);
+        vec2 delta = offset - along * segment;
+        distance_sq = min(distance_sq, dot(delta, delta));
+        y = next_y;
+    }
+    return stroke_coverage(sqrt(distance_sq) - 1.5);
+}
+
 vec4 draw_histogram(vec2 px) {
     vec2 origin = vec2(MARGIN * SCALE);
     vec2 local;
@@ -4995,7 +5021,6 @@ vec4 draw_histogram(vec2 px) {
     float current_height = preview_histogram_current[index];
     float plot_span = PREVIEW_HISTOGRAM_EXTENT - 1.0;
     float pq_input = float(column) / plot_span;
-    float pq_output = preview_histogram_curve[column];
     float level = 1.0 - floor(local.y) / plot_span;
 
     vec3 tint = vec3(0.0);
@@ -5013,15 +5038,12 @@ vec4 draw_histogram(vec2 px) {
         tint = vec3(0.48);
     }
 
-    if (abs(level - pq_output) <= 1.5 / plot_span) {
-        tint = PREVIEW_REFERENCE_COLOR;
-    }
-
     if (preview_cut_marker(local)) {
-        tint = vec3(1.0, 0.0, 0.0);
+        return vec4(1.0, 0.0, 0.0, 1.0);
     }
 
-    return preview_plot_color(tint);
+    float coverage = preview_curve_coverage(column, plot_span - floor(local.y), plot_span);
+    return preview_plot_color(tint, PREVIEW_REFERENCE_COLOR, coverage);
 }
 
 // ITU-R BT.2525-0 HLG reference for Fitzpatrick skin types 1-4. Saturation
@@ -5037,59 +5059,36 @@ float cross_2d(vec2 a, vec2 b) {
     return a.x * b.y - a.y * b.x;
 }
 
-float distance_to_ray(vec2 point, vec2 direction) {
-    if (dot(point, direction) < 0.0) {
-        return 1e6;
-    }
-    return abs(cross_2d(direction, point));
-}
-
-vec3 draw_skin_tone_reference(vec2 plane, float line_width) {
+vec4 draw_skin_tone_reference(vec3 tint, vec2 plane, float pixel_size) {
     vec2 hue_range = radians(BT2525_SKIN_HUE_RANGE);
     vec2 radius_range = BT2525_SKIN_SATURATION_RANGE *
                         BT2525_HLG_MAX_PRIMARY_CHROMA /
                         PREVIEW_VECTORSCOPE_AB_RANGE;
+    vec2 low_hue = vec2(cos(hue_range.x), sin(hue_range.x));
+    vec2 high_hue = vec2(cos(hue_range.y), sin(hue_range.y));
     float radius = length(plane);
-    vec2 minimum_hue_direction = vec2(
-        cos(hue_range.x),
-        sin(hue_range.x)
-    );
-    vec2 maximum_hue_direction = vec2(
-        cos(hue_range.y),
-        sin(hue_range.y)
-    );
-    bool inside_hue = cross_2d(minimum_hue_direction, plane) >= 0.0 &&
-                      cross_2d(maximum_hue_direction, plane) <= 0.0;
-    bool inside_radius = radius >= radius_range.x &&
-                         radius <= radius_range.y;
-    float hue_edge_distance = min(
-        distance_to_ray(plane, minimum_hue_direction),
-        distance_to_ray(plane, maximum_hue_direction)
-    );
-    float radius_edge_distance = min(
-        abs(radius - radius_range.x),
-        abs(radius - radius_range.y)
-    );
-
-    vec3 tint = inside_hue && inside_radius
-        ? vec3(0.10, 0.04, 0.01)
-        : vec3(0.0);
-    if ((inside_radius && hue_edge_distance < line_width) ||
-        (inside_hue && radius_edge_distance < line_width)) {
-        tint = max(tint, PREVIEW_REFERENCE_COLOR);
+    float hue_inset = min(cross_2d(low_hue, plane), cross_2d(plane, high_hue));
+    float radius_inset = min(radius - radius_range.x, radius_range.y - radius);
+    float inset = min(hue_inset, radius_inset);
+    if (inset >= 0.0) {
+        tint = max(tint, vec3(0.10, 0.04, 0.01));
     }
+    float outline = stroke_coverage(abs(inset) / pixel_size - 1.0);
 
+    // Four pixels on, four off. Filter both the sides and the ends of each dash.
     float center_hue = 0.5 * (hue_range.x + hue_range.y);
-    vec2 center_direction = vec2(cos(center_hue), sin(center_hue));
-    float center_distance = distance_to_ray(plane, center_direction);
-    float pixel_radius = radius * 0.5 * PREVIEW_VECTORSCOPE_EXTENT;
-    bool center_dash = fract(pixel_radius / 8.0) < 0.5;
-    if (radius <= 1.0 && center_dash &&
-        center_distance < line_width) {
-        tint = max(tint, PREVIEW_REFERENCE_COLOR);
-    }
+    vec2 direction = vec2(cos(center_hue), sin(center_hue));
+    vec2 point = plane / pixel_size;
+    float along = dot(point, direction);
+    float across = abs(cross_2d(direction, point));
+    float ray_length = 1.0 / pixel_size;
+    float last_dash = ceil(ray_length / 8.0) - 1.0;
+    float start = 8.0 * clamp(floor((along + 2.0) / 8.0), 0.0, last_dash);
+    float end = min(start + 4.0, ray_length);
+    float dash_edge = max(max(start - along, along - end), across - 1.0);
+    float dash = stroke_coverage(dash_edge);
 
-    return tint;
+    return preview_plot_color(tint, max(tint, PREVIEW_REFERENCE_COLOR), max(outline, dash));
 }
 
 vec4 draw_vectorscope(vec2 px) {
@@ -5152,9 +5151,8 @@ vec4 draw_vectorscope(vec2 px) {
         tint = vec3(0.10);
     }
 
-    tint = max(tint, draw_skin_tone_reference(plane, line_width));
     tint = max(tint, trace_color * sqrt(density));
-    return preview_plot_color(tint);
+    return draw_skin_tone_reference(tint, plane, line_width);
 }
 
 bool glyph_pixel(uint glyph, vec2 p) {
