@@ -702,7 +702,6 @@ void merge_workgroup_histogram(uint tid, uint zone_index) {
     }
 }
 
-
 // Each workgroup covers 32x32 texels of the 512x288 map for the global
 // histogram and takes one filtered sample per lane for a 16x16 matrix zone.
 // Keep the filtered sampling path for the zone. Its rounding can move
@@ -1958,7 +1957,6 @@ void hook() {
     }
 }
 
-
 //!HOOK OUTPUT
 //!BIND REGION_HISTORY
 //!BIND METERED
@@ -1981,7 +1979,6 @@ void hook() {
 // history, and the regular path blends history with the target using alpha.
 // A repeat PTS on the regular path uses alpha = 0 to hold valid samples.
 // The LUT pass owns both the history and the current-frame display samples.
-
 
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
@@ -2864,7 +2861,7 @@ vec3 RGB_to_XYZ(vec3 RGB) {
     const mat3 M = mat3(
         0.6369580483012914, 0.14461690358620832,  0.1688809751641721,
         0.2627002120112671, 0.6779980715188708,   0.05930171646986196,
-        0.0               , 0.028072693049087428, 1.060985057710791
+        0.0,                0.028072693049087428, 1.060985057710791
     );
     return RGB * M;
 }
@@ -2894,7 +2891,7 @@ vec3 XYZm_to_XYZ(vec3 XYZm) {
 }
 
 vec3 XYZ_to_LMS(vec3 XYZ) {
-    const mat3 M =mat3(
+    const mat3 M = mat3(
          0.41478972, 0.579999, 0.0146480,
         -0.2015100,  1.120649, 0.0531008,
         -0.0166008,  0.264800, 0.6684799
@@ -2988,7 +2985,7 @@ float hke_fh_hellwig(float h, float a1, float a2, float a3, float a4, float a5) 
 // [The Helmholtz–Kohlrausch effect on display-based light colors and simulated substrate colors](https://doi.org/10.1002/col.22839)
 float hke_fh_high(float h, float k1, float k2, float k3, float k4) {
     h = mod(mod(degrees(h), 360.0) + 360.0, 360.0);
-    float by = k1 * abs(sin(radians((h - 90.0)/ 2.0))) + k2;
+    float by = k1 * abs(sin(radians((h - 90.0) / 2.0))) + k2;
     float r  = h <= 90.0 || h >= 270.0 ? k3 * abs(cos(radians(h))) + k4 : 0.0;
     return by + r;
 }
@@ -3984,7 +3981,6 @@ uint metric_label_glyph(int ch) {
     return FONT_LETTERS[max(ch - CH_A, 0)];
 }
 
-
 uint integer_digit_count(uint int_part) {
     uint digits = 1u;
     if      (int_part >= 10000u) digits = 5u;
@@ -4751,7 +4747,6 @@ vec4 hook() {
     color.rgb = recover_gamut_rgb(lab, color.rgb);
     return color;
 }
-
 
 //!HOOK OUTPUT
 //!BIND HOOKED
