@@ -4783,6 +4783,7 @@ const float PAD = 2.0;
 const float SCALE = 4.0;
 const float LINE_H = CHAR_H + 2.0;
 const float GAP = 6.0 * SCALE;
+const vec4 PREVIEW_PANEL_BACKGROUND = vec4(0.0, 0.0, 0.0, 0.9);
 
 // Cyan bars show the exposed frame distribution with logarithmic height.
 // The yellow curve plots the neutral LUT in PQ, with exposed input on
@@ -4919,13 +4920,18 @@ vec4 draw_matrix_metering(vec2 position) {
     return vec4(tint, opacity);
 }
 
+// Empty plot pixels show the panel background. All plotted marks are opaque.
+vec4 preview_plot_color(vec3 tint) {
+    return any(greaterThan(tint, vec3(0.0))) ? vec4(tint, 1.0) : PREVIEW_PANEL_BACKGROUND;
+}
+
 bool outside_panel_bounds(vec2 position, vec2 lower_bound, vec2 upper_bound) {
     return any(lessThan(position, lower_bound)) ||
            any(greaterThan(position, upper_bound));
 }
 
 // Return false with transparent color outside the padded bounds,
-// or opaque black in the padding. Return true inside the panel.
+// or the panel background in the padding. Return true inside the panel.
 bool preview_panel_point(
     vec2 px,
     vec2 origin,
@@ -4947,7 +4953,7 @@ bool preview_panel_point(
 
     if (any(lessThan(local, vec2(0.0))) ||
         any(greaterThanEqual(local, vec2(extent)))) {
-        colour = vec4(0.0, 0.0, 0.0, 1.0);
+        colour = PREVIEW_PANEL_BACKGROUND;
         return false;
     }
 
@@ -5014,7 +5020,7 @@ vec4 draw_histogram(vec2 px) {
         tint = vec3(1.0, 0.0, 0.0);
     }
 
-    return vec4(tint, 1.0);
+    return preview_plot_color(tint);
 }
 
 // ITU-R BT.2525-0 HLG reference for Fitzpatrick skin types 1-4. Saturation
@@ -5147,7 +5153,7 @@ vec4 draw_vectorscope(vec2 px) {
 
     tint = max(tint, draw_skin_tone_reference(plane, line_width));
     tint = max(tint, trace_color * sqrt(density));
-    return vec4(tint, 1.0);
+    return preview_plot_color(tint);
 }
 
 bool glyph_pixel(uint glyph, vec2 p) {
@@ -5196,7 +5202,7 @@ vec4 draw_metrics_panel(vec2 px) {
         return vec4(0.0);
     }
 
-    vec4 r = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 r = PREVIEW_PANEL_BACKGROUND;
     float row_stride = LINE_H * SCALE;
     int row = int(floor((px.y - o0.y) / row_stride));
 
