@@ -4443,9 +4443,8 @@ vec4 hook() {
 // Histogram heights are constant across each four-pixel bin, while the tone
 // curve varies once per plot column. Convert counts to logarithmic heights
 // and sample the curve once before drawing the panel.
-// Prepare metric glyphs and row widths in the same dispatch; synchronize the
-// width writes before reducing the panel width. The preview drawing pass
-// reads these prepared buffers instead of formatting values per pixel.
+// One invocation formats each metric row. The workgroup shares the row
+// widths to size the panel. The drawing pass reads the finished layout.
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
@@ -4557,14 +4556,8 @@ const uint FONT_COLON = 0x0410u;
 const uint FONT_DOT   = 0x2000u;
 const uint FONT_MINUS = 0x01C0u;
 const uint FONT_SPACE = 0x0000u;
-const uint FONT_TOFU  = 0x7FFFu;
 
 const int CH_SPACE = 32;
-const int CH_MINUS = 45;
-const int CH_DOT   = 46;
-const int CH_0 = 48;
-const int CH_9 = 57;
-const int CH_COLON = 58;
 const int CH_A = 65;
 const int CH_E = 69;
 const int CH_G = 71;
@@ -4576,21 +4569,10 @@ const int CH_S = 83;
 const int CH_T = 84;
 const int CH_V = 86;
 const int CH_X = 88;
-const int CH_Z = 90;
 
-uint get_glyph(int ch) {
-    if (ch >= CH_0 && ch <= CH_9) {
-        return FONT_DIGITS[ch - CH_0];
-    }
-    if (ch >= CH_A && ch <= CH_Z) {
-        return FONT_LETTERS[ch - CH_A];
-    }
-
+uint metric_label_glyph(int ch) {
     if (ch == CH_SPACE) return FONT_SPACE;
-    if (ch == CH_MINUS) return FONT_MINUS;
-    if (ch == CH_DOT)   return FONT_DOT;
-    if (ch == CH_COLON) return FONT_COLON;
-    return FONT_TOFU;
+    return FONT_LETTERS[max(ch - CH_A, 0)];
 }
 
 
@@ -4612,60 +4594,6 @@ uint number_fixed_value(float value) {
         ? min(magnitude * 100.0 + 0.5, float(NUMBER_FIXED_MAX))
         : 0.0;
     return uint(scaled);
-}
-
-// Number format: a three-character label, colon, optional sign,
-// up to five integer digits, and two decimal places.
-const float LABEL_CHARACTERS = 4.0;
-const float NUMBER_SIGN_CHARACTERS = 1.0;
-const float NUMBER_DECIMAL_CHARACTERS = 3.0;
-
-float number_advance(float characters) {
-    return characters * (CHAR_W + SPACING);
-}
-
-float number_width(float value) {
-    uint int_part = number_fixed_value(value) / 100u;
-    uint digits = integer_digit_count(int_part);
-
-    float characters = float(digits) + NUMBER_DECIMAL_CHARACTERS +
-                       (value < 0.0 ? NUMBER_SIGN_CHARACTERS : 0.0);
-    return number_advance(characters);
-}
-
-uint decimal_divisor(uint position_from_right) {
-    if (position_from_right == 4u) return 10000u;
-    if (position_from_right == 3u) return 1000u;
-    if (position_from_right == 2u) return 100u;
-    if (position_from_right == 1u) return 10u;
-    return 1u;
-}
-
-int number_character(float value, int index) {
-    bool negative = value < 0.0;
-    uint fixed_value = number_fixed_value(value);
-    uint int_part = fixed_value / 100u;
-    uint dec_part = fixed_value - int_part * 100u;
-    uint digits = integer_digit_count(int_part);
-
-    if (negative) {
-        if (index == 0) {
-            return CH_MINUS;
-        }
-        index--;
-    }
-
-    if (index < int(digits)) {
-        uint position_from_right = digits - 1u - uint(index);
-        uint digit = (int_part / decimal_divisor(position_from_right)) % 10u;
-        return CH_0 + int(digit);
-    }
-
-    index -= int(digits);
-    if (index == 0) return CH_DOT;
-    if (index == 1) return CH_0 + int(dec_part / 10u);
-    if (index == 2) return CH_0 + int(dec_part % 10u);
-    return CH_SPACE;
 }
 
 // Metrics table entry: label, value source, and minimum metering level.
@@ -4744,41 +4672,63 @@ int metrics_row_slot(int position, int metering) {
 
 const uint PREVIEW_METRICS_CHARACTERS = 13u;
 
+// Write a signed decimal with two fractional digits and return the next slot.
+uint write_metric_number(uint cursor, float value) {
+    uint hundredths = number_fixed_value(value);
+    uint whole = hundredths / 100u;
+    uint fraction = hundredths % 100u;
+    if (value < 0.0) {
+        preview_metrics_glyphs[cursor++] = FONT_MINUS;
+    }
+
+    uint digits = integer_digit_count(whole);
+    cursor += digits;
+    for (uint digit = 1u; digit <= digits; digit++) {
+        preview_metrics_glyphs[cursor - digit] = FONT_DIGITS[whole % 10u];
+        whole /= 10u;
+    }
+    preview_metrics_glyphs[cursor++] = FONT_DOT;
+    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction / 10u];
+    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction % 10u];
+    return cursor;
+}
+
+float prepare_metric_row(uint row, int count, int metering) {
+    uint start = row * PREVIEW_METRICS_CHARACTERS;
+    uint cursor = start;
+    if (int(row) < count) {
+        MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.x);
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
+        preview_metrics_glyphs[cursor++] = FONT_COLON;
+        cursor = write_metric_number(cursor, metrics_row_value(entry.value));
+    }
+
+    float width = float(cursor - start) * (CHAR_W + SPACING);
+    while (cursor < start + PREVIEW_METRICS_CHARACTERS) {
+        preview_metrics_glyphs[cursor++] = FONT_SPACE;
+    }
+    return width;
+}
+
+shared float row_widths[METRICS_ROW_SLOTS];
+
 void prepare_preview_metrics(uint index) {
     int metering = int(enable_metering);
     int count = metrics_row_count(metering);
-    if (index < uint(METRICS_ROW_SLOTS) * PREVIEW_METRICS_CHARACTERS) {
-        uint row = index / PREVIEW_METRICS_CHARACTERS;
-        uint character = index % PREVIEW_METRICS_CHARACTERS;
-        uint glyph = FONT_SPACE;
-        float width = 0.0;
-        if (int(row) < count) {
-            MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
-            float value = metrics_row_value(entry.value);
-            width = number_advance(LABEL_CHARACTERS) + number_width(value);
-            int ch;
-            if (character < 3u) {
-                ch = entry.label[int(character)];
-            } else if (character == 3u) {
-                ch = CH_COLON;
-            } else {
-                ch = number_character(value, int(character) - 4);
-            }
-            glyph = get_glyph(ch);
-        }
-        preview_metrics_glyphs[index] = glyph;
-        if (character == 0u) {
-            preview_metrics_widths[row] = width;
-        }
+    if (index < uint(METRICS_ROW_SLOTS)) {
+        float width = prepare_metric_row(index, count, metering);
+        row_widths[index] = width;
+        preview_metrics_widths[index] = width;
     }
-    memoryBarrierBuffer();
     barrier();
     if (index == 0u) {
-        preview_metrics_count = uint(count);
         float width = 0.0;
         for (int row = 0; row < count; row++) {
-            width = max(width, preview_metrics_widths[row]);
+            width = max(width, row_widths[row]);
         }
+        preview_metrics_count = uint(count);
         preview_metrics_max_width = width;
     }
 }
