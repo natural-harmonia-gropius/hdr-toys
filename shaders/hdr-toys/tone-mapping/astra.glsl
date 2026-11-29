@@ -4497,7 +4497,7 @@ float J_to_I(float J) {
 }
 
 // The histogram's yellow curve projects the 1D LUT onto the scalar neutral
-// axis using PQ, absolute luminance, I_z and J. The full RGB LUT path can
+// axis using PQ, I_z and J. The full RGB LUT path can
 // give slightly different results for gray pixels because their a/b
 // components can be nonzero.
 float sample_preview_curve_j(float coordinate) {
@@ -4520,11 +4520,13 @@ float sample_preview_curve_j(float coordinate) {
 }
 
 float preview_curve_pq(float pq_coordinate) {
-    float absolute_input = pq_eotf(clamp(pq_coordinate, 0.0, 1.0));
-    float input_j = I_to_J(iz_eotf_inv(absolute_input));
+    // Iz uses 1.7 times the PQ exponent. The PQ code for zero nits is c1^m2.
+    const float pq_black = pow(c1, m2);
+    float input_pq = clamp(pq_coordinate, pq_black, 1.0);
+    float input_j = I_to_J(pow(input_pq, 1.7));
     float output_j = sample_preview_curve_j(input_j);
-    float absolute_output = iz_eotf(J_to_I(output_j));
-    return clamp(pq_eotf_inv(absolute_output), 0.0, 1.0);
+    float output_iz = max(J_to_I(output_j), 0.0);
+    return clamp(pow(output_iz, 1.0 / 1.7), pq_black, 1.0);
 }
 
 void prepare_preview_histogram_bin(uint index) {
