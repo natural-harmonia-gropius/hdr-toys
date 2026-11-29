@@ -3835,6 +3835,332 @@ void hook() {
 }
 
 //!HOOK OUTPUT
+//!BIND METERED
+//!BIND METADATA
+//!BIND LUTS
+//!BIND PREVIEW_HISTOGRAM
+//!BIND PREVIEW_METRICS
+//!SAVE EMPTY
+//!WIDTH 256
+//!HEIGHT 1
+//!COMPUTE 256 1 256 1
+//!WHEN preview_metering
+//!DESC metering (preview, histogram and metrics preparation)
+
+// Histogram heights are constant across each four-pixel bin, while the tone
+// curve varies once per plot column. Convert counts to logarithmic heights
+// and sample the curve once before drawing the panel.
+// One invocation formats each metric row. The workgroup shares the row
+// widths to size the panel. The drawing pass reads the finished layout.
+
+const uint PREVIEW_HISTOGRAM_SIZE = 64u;
+const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
+
+const int PREVIEW_FORWARD_LUT_SIZE = 65;
+const int PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE = 129;
+const int PREVIEW_CURVE_ROW = PREVIEW_FORWARD_LUT_SIZE +
+                              PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE;
+const int PREVIEW_CURVE_SIZE = 1024;
+
+const float m1 = 2610.0 / 4096.0 / 4.0;
+const float m2 = 2523.0 / 4096.0 * 128.0;
+const float c1 = 3424.0 / 4096.0;
+const float c2 = 2413.0 / 4096.0 * 32.0;
+const float c3 = 2392.0 / 4096.0 * 32.0;
+const float pw = 10000.0;
+const float m2_z = 1.7 * m2;
+const float d = -0.56;
+const float d0 = 1.6295499532821566e-11;
+
+float pq_eotf(float x) {
+    float t = pow(x, 1.0 / m2);
+    return pow(max(t - c1, 0.0) / (c2 - c3 * t), 1.0 / m1) * pw;
+}
+
+// The encoders take finite, nonnegative absolute light in cd/m^2 and can
+// return codes above 1.0 for values above pw. Clamp the result at call
+// sites that require normalized PQ.
+float pq_eotf_inv(float x) {
+    float t = pow(x / pw, m1);
+    return pow((c1 + c2 * t) / (1.0 + c3 * t), m2);
+}
+
+float iz_eotf_inv(float x) {
+    float t = pow(x / pw, m1);
+    return pow((c1 + c2 * t) / (1.0 + c3 * t), m2_z);
+}
+
+float iz_eotf(float x) {
+    float t = pow(x, 1.0 / m2_z);
+    return pow(max(t - c1, 0.0) / (c2 - c3 * t), 1.0 / m1) * pw;
+}
+
+float I_to_J(float I) {
+    return ((1.0 + d) * I) / (1.0 + (d * I)) - d0;
+}
+
+float J_to_I(float J) {
+    return (J + d0) / (1.0 + d - d * (J + d0));
+}
+
+// The histogram's yellow curve projects the 1D LUT onto the scalar neutral
+// axis using PQ, I_z and J. The full RGB LUT path can
+// give slightly different results for gray pixels because their a/b
+// components can be nonzero.
+float sample_preview_curve_j(float coordinate) {
+    float position = clamp(coordinate, 0.0, 1.0) *
+                     float(PREVIEW_CURVE_SIZE - 1);
+    int lower_index = int(floor(position));
+    int upper_index = min(lower_index + 1, PREVIEW_CURVE_SIZE - 1);
+    float weight = fract(position);
+    float lower_value = texelFetch(
+        LUTS_raw,
+        ivec2(lower_index, PREVIEW_CURVE_ROW),
+        0
+    ).x;
+    float upper_value = texelFetch(
+        LUTS_raw,
+        ivec2(upper_index, PREVIEW_CURVE_ROW),
+        0
+    ).x;
+    return LUTS_mul * mix(lower_value, upper_value, weight);
+}
+
+float preview_curve_pq(float pq_coordinate) {
+    // Iz uses 1.7 times the PQ exponent. The PQ code for zero nits is c1^m2.
+    const float pq_black = pow(c1, m2);
+    float input_pq = clamp(pq_coordinate, pq_black, 1.0);
+    float input_j = I_to_J(pow(input_pq, 1.7));
+    float output_j = sample_preview_curve_j(input_j);
+    float output_iz = max(J_to_I(output_j), 0.0);
+    return clamp(pow(output_iz, 1.0 / 1.7), pq_black, 1.0);
+}
+
+void prepare_preview_histogram_bin(uint index) {
+    float count = float(preview_histogram_counts[index]);
+    preview_histogram_current[index] = log2(1.0 + count) /
+        log2(1.0 + float(max(metered_histogram_count, 1u)));
+}
+
+void prepare_preview_curve_column(uint index) {
+    // The first and last column centers are the PQ endpoints.
+    float pq_input = float(index) / float(PREVIEW_HISTOGRAM_COLUMN_COUNT - 1u);
+    preview_histogram_curve[index] = preview_curve_pq(pq_input);
+}
+
+const float CHAR_W = 3.0;
+const float SPACING = 1.0;
+
+const uint FONT_DIGITS[10] = uint[10](
+    0x7B6Fu, 0x749Au, 0x73E7u, 0x79E7u, 0x49EDu,
+    0x79CFu, 0x7BCFu, 0x4927u, 0x7BEFu, 0x79EFu
+);
+const uint FONT_LETTERS[26] = uint[26](
+    0x5BEFu, 0x3AEBu, 0x724Fu, 0x3B6Bu, 0x72CFu, 0x12CFu, 0x7B4Fu,
+    0x5BEDu, 0x7497u, 0x7B24u, 0x5AEDu, 0x7249u, 0x5BFDu, 0x5B6Fu,
+    0x7B6Fu, 0x13EFu, 0x49EFu, 0x5AEFu, 0x388Eu, 0x2497u, 0x7B6Du,
+    0x256Du, 0x5FEDu, 0x5AADu, 0x24ADu, 0x72A7u
+);
+const uint FONT_COLON = 0x0410u;
+const uint FONT_DOT   = 0x2000u;
+const uint FONT_MINUS = 0x01C0u;
+const uint FONT_SPACE = 0x0000u;
+
+const int CH_SPACE = 32;
+const int CH_A = 65;
+const int CH_E = 69;
+const int CH_G = 71;
+const int CH_H = 72;
+const int CH_I = 73;
+const int CH_M = 77;
+const int CH_N = 78;
+const int CH_S = 83;
+const int CH_T = 84;
+const int CH_V = 86;
+const int CH_X = 88;
+
+uint metric_label_glyph(int ch) {
+    if (ch == CH_SPACE) return FONT_SPACE;
+    return FONT_LETTERS[max(ch - CH_A, 0)];
+}
+
+
+uint integer_digit_count(uint int_part) {
+    uint digits = 1u;
+    if      (int_part >= 10000u) digits = 5u;
+    else if (int_part >= 1000u)  digits = 4u;
+    else if (int_part >= 100u)   digits = 3u;
+    else if (int_part >= 10u)    digits = 2u;
+    return digits;
+}
+
+const uint NUMBER_FIXED_MAX = 9999999u;
+
+uint number_fixed_value(float value) {
+    float magnitude = abs(value);
+    // Convert to hundredths with saturation; map NaN to zero.
+    float scaled = magnitude >= 0.0
+        ? min(magnitude * 100.0 + 0.5, float(NUMBER_FIXED_MAX))
+        : 0.0;
+    return uint(scaled);
+}
+
+// Metrics table entry: label, value source, and minimum metering level.
+struct MetricsRow {
+    ivec3 label;
+    int value;
+    int metering;
+};
+
+const int METERING_NONE = 0;
+const int METERING_MINMAX = 1;
+const int METERING_FULL = 2;
+
+const int VAL_INPUT_MAX = 0;
+const int VAL_INPUT_MIN = 1;
+const int VAL_INPUT_AVG = 2;
+const int VAL_HISTOGRAM_AVG = 3;
+const int VAL_MATRIX_AVG = 4;
+const int VAL_MATRIX_MIX = 5;
+const int VAL_EXPOSURE_EV = 6;
+const int VAL_EXPOSED_MAX = 7;
+
+const MetricsRow METRICS_ROWS[] = MetricsRow[](
+    MetricsRow(ivec3(CH_M, CH_A, CH_X), VAL_INPUT_MAX, METERING_NONE),
+    MetricsRow(ivec3(CH_M, CH_I, CH_N), VAL_INPUT_MIN, METERING_NONE),
+    MetricsRow(ivec3(CH_A, CH_V, CH_G), VAL_INPUT_AVG, METERING_NONE),
+    MetricsRow(ivec3(CH_H, CH_S, CH_T), VAL_HISTOGRAM_AVG, METERING_FULL),
+    MetricsRow(ivec3(CH_M, CH_A, CH_T), VAL_MATRIX_AVG, METERING_FULL),
+    MetricsRow(ivec3(CH_M, CH_I, CH_X), VAL_MATRIX_MIX, METERING_FULL),
+    MetricsRow(ivec3(CH_E, CH_V, CH_SPACE), VAL_EXPOSURE_EV, METERING_NONE),
+    MetricsRow(ivec3(CH_E, CH_M, CH_X), VAL_EXPOSED_MAX, METERING_NONE)
+);
+
+const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
+
+// Values display in cd/m^2, EV, or a matrix blend fraction from 0 to 1.
+float metrics_row_value(int value) {
+    if (value == VAL_INPUT_MAX) return pq_eotf(input_max_i);
+    if (value == VAL_INPUT_MIN) return pq_eotf(input_min_i);
+    if (value == VAL_INPUT_AVG) return pq_eotf(input_avg_i);
+    if (value == VAL_HISTOGRAM_AVG) return pq_eotf(metered_histogram_average);
+    if (value == VAL_MATRIX_AVG) return pq_eotf(metered_matrix_average);
+    if (value == VAL_MATRIX_MIX) return metered_matrix_blend;
+    if (value == VAL_EXPOSURE_EV) return exposure_ev;
+    if (value == VAL_EXPOSED_MAX) return pq_eotf(exposed_max_i);
+    return 0.0;
+}
+
+bool metrics_row_visible(int slot, int metering) {
+    return metering >= METRICS_ROWS[slot].metering;
+}
+
+int metrics_row_count(int metering) {
+    int count = 0;
+    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
+        if (metrics_row_visible(slot, metering)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int metrics_row_slot(int position, int metering) {
+    int visible = 0;
+    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
+        if (!metrics_row_visible(slot, metering)) {
+            continue;
+        }
+        if (visible == position) {
+            return slot;
+        }
+        visible++;
+    }
+    return 0;
+}
+
+// MAX:10000.00 fills a row. Signed EV is limited to 64 stops in magnitude.
+const uint PREVIEW_METRICS_CHARACTERS =
+    uint(preview_metrics_glyphs.length() / preview_metrics_widths.length());
+
+// Write a signed decimal with two fractional digits and return the next slot.
+uint write_metric_number(uint cursor, float value) {
+    uint hundredths = number_fixed_value(value);
+    uint whole = hundredths / 100u;
+    uint fraction = hundredths % 100u;
+    if (value < 0.0 && hundredths != 0u) {
+        preview_metrics_glyphs[cursor++] = FONT_MINUS;
+    }
+
+    uint digits = integer_digit_count(whole);
+    cursor += digits;
+    for (uint digit = 1u; digit <= digits; digit++) {
+        preview_metrics_glyphs[cursor - digit] = FONT_DIGITS[whole % 10u];
+        whole /= 10u;
+    }
+    preview_metrics_glyphs[cursor++] = FONT_DOT;
+    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction / 10u];
+    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction % 10u];
+    return cursor;
+}
+
+float prepare_metric_row(uint row, int count, int metering) {
+    uint start = row * PREVIEW_METRICS_CHARACTERS;
+    uint cursor = start;
+    if (int(row) < count) {
+        MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.x);
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
+        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
+        preview_metrics_glyphs[cursor++] = FONT_COLON;
+        // The selected average uses raw PQ zero for a missing measurement.
+        if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
+            preview_metrics_glyphs[cursor++] = FONT_MINUS;
+            preview_metrics_glyphs[cursor++] = FONT_MINUS;
+        } else {
+            cursor = write_metric_number(cursor, metrics_row_value(entry.value));
+        }
+    }
+
+    float width = float(cursor - start) * (CHAR_W + SPACING);
+    while (cursor < start + PREVIEW_METRICS_CHARACTERS) {
+        preview_metrics_glyphs[cursor++] = FONT_SPACE;
+    }
+    return width;
+}
+
+shared float row_widths[METRICS_ROW_SLOTS];
+
+void prepare_preview_metrics(uint index) {
+    int metering = int(enable_metering);
+    int count = metrics_row_count(metering);
+    if (index < uint(METRICS_ROW_SLOTS)) {
+        float width = prepare_metric_row(index, count, metering);
+        row_widths[index] = width;
+        preview_metrics_widths[index] = width;
+    }
+    barrier();
+    if (index == 0u) {
+        float width = 0.0;
+        for (int row = 0; row < count; row++) {
+            width = max(width, row_widths[row]);
+        }
+        preview_metrics_count = uint(count);
+        preview_metrics_max_width = width;
+    }
+}
+
+void hook() {
+    // One 256-lane workgroup covers the entire plot.
+    uint index = gl_LocalInvocationIndex;
+    if (index < PREVIEW_HISTOGRAM_SIZE) {
+        prepare_preview_histogram_bin(index);
+    }
+    prepare_preview_curve_column(index);
+    prepare_preview_metrics(index);
+}
+
+//!HOOK OUTPUT
 //!BIND HOOKED
 //!BIND LUTS
 //!BIND METADATA
@@ -4426,332 +4752,6 @@ vec4 hook() {
     return color;
 }
 
-
-//!HOOK OUTPUT
-//!BIND METERED
-//!BIND METADATA
-//!BIND LUTS
-//!BIND PREVIEW_HISTOGRAM
-//!BIND PREVIEW_METRICS
-//!SAVE EMPTY
-//!WIDTH 256
-//!HEIGHT 1
-//!COMPUTE 256 1 256 1
-//!WHEN preview_metering
-//!DESC metering (preview, histogram and metrics preparation)
-
-// Histogram heights are constant across each four-pixel bin, while the tone
-// curve varies once per plot column. Convert counts to logarithmic heights
-// and sample the curve once before drawing the panel.
-// One invocation formats each metric row. The workgroup shares the row
-// widths to size the panel. The drawing pass reads the finished layout.
-
-const uint PREVIEW_HISTOGRAM_SIZE = 64u;
-const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
-
-const int PREVIEW_FORWARD_LUT_SIZE = 65;
-const int PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE = 129;
-const int PREVIEW_CURVE_ROW = PREVIEW_FORWARD_LUT_SIZE +
-                              PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE;
-const int PREVIEW_CURVE_SIZE = 1024;
-
-const float m1 = 2610.0 / 4096.0 / 4.0;
-const float m2 = 2523.0 / 4096.0 * 128.0;
-const float c1 = 3424.0 / 4096.0;
-const float c2 = 2413.0 / 4096.0 * 32.0;
-const float c3 = 2392.0 / 4096.0 * 32.0;
-const float pw = 10000.0;
-const float m2_z = 1.7 * m2;
-const float d = -0.56;
-const float d0 = 1.6295499532821566e-11;
-
-float pq_eotf(float x) {
-    float t = pow(x, 1.0 / m2);
-    return pow(max(t - c1, 0.0) / (c2 - c3 * t), 1.0 / m1) * pw;
-}
-
-// The encoders take finite, nonnegative absolute light in cd/m^2 and can
-// return codes above 1.0 for values above pw. Clamp the result at call
-// sites that require normalized PQ.
-float pq_eotf_inv(float x) {
-    float t = pow(x / pw, m1);
-    return pow((c1 + c2 * t) / (1.0 + c3 * t), m2);
-}
-
-float iz_eotf_inv(float x) {
-    float t = pow(x / pw, m1);
-    return pow((c1 + c2 * t) / (1.0 + c3 * t), m2_z);
-}
-
-float iz_eotf(float x) {
-    float t = pow(x, 1.0 / m2_z);
-    return pow(max(t - c1, 0.0) / (c2 - c3 * t), 1.0 / m1) * pw;
-}
-
-float I_to_J(float I) {
-    return ((1.0 + d) * I) / (1.0 + (d * I)) - d0;
-}
-
-float J_to_I(float J) {
-    return (J + d0) / (1.0 + d - d * (J + d0));
-}
-
-// The histogram's yellow curve projects the 1D LUT onto the scalar neutral
-// axis using PQ, I_z and J. The full RGB LUT path can
-// give slightly different results for gray pixels because their a/b
-// components can be nonzero.
-float sample_preview_curve_j(float coordinate) {
-    float position = clamp(coordinate, 0.0, 1.0) *
-                     float(PREVIEW_CURVE_SIZE - 1);
-    int lower_index = int(floor(position));
-    int upper_index = min(lower_index + 1, PREVIEW_CURVE_SIZE - 1);
-    float weight = fract(position);
-    float lower_value = texelFetch(
-        LUTS_raw,
-        ivec2(lower_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    float upper_value = texelFetch(
-        LUTS_raw,
-        ivec2(upper_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    return LUTS_mul * mix(lower_value, upper_value, weight);
-}
-
-float preview_curve_pq(float pq_coordinate) {
-    // Iz uses 1.7 times the PQ exponent. The PQ code for zero nits is c1^m2.
-    const float pq_black = pow(c1, m2);
-    float input_pq = clamp(pq_coordinate, pq_black, 1.0);
-    float input_j = I_to_J(pow(input_pq, 1.7));
-    float output_j = sample_preview_curve_j(input_j);
-    float output_iz = max(J_to_I(output_j), 0.0);
-    return clamp(pow(output_iz, 1.0 / 1.7), pq_black, 1.0);
-}
-
-void prepare_preview_histogram_bin(uint index) {
-    float count = float(preview_histogram_counts[index]);
-    preview_histogram_current[index] = log2(1.0 + count) /
-        log2(1.0 + float(max(metered_histogram_count, 1u)));
-}
-
-void prepare_preview_curve_column(uint index) {
-    // The first and last column centers are the PQ endpoints.
-    float pq_input = float(index) / float(PREVIEW_HISTOGRAM_COLUMN_COUNT - 1u);
-    preview_histogram_curve[index] = preview_curve_pq(pq_input);
-}
-
-const float CHAR_W = 3.0;
-const float SPACING = 1.0;
-
-const uint FONT_DIGITS[10] = uint[10](
-    0x7B6Fu, 0x749Au, 0x73E7u, 0x79E7u, 0x49EDu,
-    0x79CFu, 0x7BCFu, 0x4927u, 0x7BEFu, 0x79EFu
-);
-const uint FONT_LETTERS[26] = uint[26](
-    0x5BEFu, 0x3AEBu, 0x724Fu, 0x3B6Bu, 0x72CFu, 0x12CFu, 0x7B4Fu,
-    0x5BEDu, 0x7497u, 0x7B24u, 0x5AEDu, 0x7249u, 0x5BFDu, 0x5B6Fu,
-    0x7B6Fu, 0x13EFu, 0x49EFu, 0x5AEFu, 0x388Eu, 0x2497u, 0x7B6Du,
-    0x256Du, 0x5FEDu, 0x5AADu, 0x24ADu, 0x72A7u
-);
-const uint FONT_COLON = 0x0410u;
-const uint FONT_DOT   = 0x2000u;
-const uint FONT_MINUS = 0x01C0u;
-const uint FONT_SPACE = 0x0000u;
-
-const int CH_SPACE = 32;
-const int CH_A = 65;
-const int CH_E = 69;
-const int CH_G = 71;
-const int CH_H = 72;
-const int CH_I = 73;
-const int CH_M = 77;
-const int CH_N = 78;
-const int CH_S = 83;
-const int CH_T = 84;
-const int CH_V = 86;
-const int CH_X = 88;
-
-uint metric_label_glyph(int ch) {
-    if (ch == CH_SPACE) return FONT_SPACE;
-    return FONT_LETTERS[max(ch - CH_A, 0)];
-}
-
-
-uint integer_digit_count(uint int_part) {
-    uint digits = 1u;
-    if      (int_part >= 10000u) digits = 5u;
-    else if (int_part >= 1000u)  digits = 4u;
-    else if (int_part >= 100u)   digits = 3u;
-    else if (int_part >= 10u)    digits = 2u;
-    return digits;
-}
-
-const uint NUMBER_FIXED_MAX = 9999999u;
-
-uint number_fixed_value(float value) {
-    float magnitude = abs(value);
-    // Convert to hundredths with saturation; map NaN to zero.
-    float scaled = magnitude >= 0.0
-        ? min(magnitude * 100.0 + 0.5, float(NUMBER_FIXED_MAX))
-        : 0.0;
-    return uint(scaled);
-}
-
-// Metrics table entry: label, value source, and minimum metering level.
-struct MetricsRow {
-    ivec3 label;
-    int value;
-    int metering;
-};
-
-const int METERING_NONE = 0;
-const int METERING_MINMAX = 1;
-const int METERING_FULL = 2;
-
-const int VAL_INPUT_MAX = 0;
-const int VAL_INPUT_MIN = 1;
-const int VAL_INPUT_AVG = 2;
-const int VAL_HISTOGRAM_AVG = 3;
-const int VAL_MATRIX_AVG = 4;
-const int VAL_MATRIX_MIX = 5;
-const int VAL_EXPOSURE_EV = 6;
-const int VAL_EXPOSED_MAX = 7;
-
-const MetricsRow METRICS_ROWS[] = MetricsRow[](
-    MetricsRow(ivec3(CH_M, CH_A, CH_X), VAL_INPUT_MAX, METERING_NONE),
-    MetricsRow(ivec3(CH_M, CH_I, CH_N), VAL_INPUT_MIN, METERING_NONE),
-    MetricsRow(ivec3(CH_A, CH_V, CH_G), VAL_INPUT_AVG, METERING_NONE),
-    MetricsRow(ivec3(CH_H, CH_S, CH_T), VAL_HISTOGRAM_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_A, CH_T), VAL_MATRIX_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_I, CH_X), VAL_MATRIX_MIX, METERING_FULL),
-    MetricsRow(ivec3(CH_E, CH_V, CH_SPACE), VAL_EXPOSURE_EV, METERING_NONE),
-    MetricsRow(ivec3(CH_E, CH_M, CH_X), VAL_EXPOSED_MAX, METERING_NONE)
-);
-
-const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
-
-// Values display in cd/m^2, EV, or a matrix blend fraction from 0 to 1.
-float metrics_row_value(int value) {
-    if (value == VAL_INPUT_MAX) return pq_eotf(input_max_i);
-    if (value == VAL_INPUT_MIN) return pq_eotf(input_min_i);
-    if (value == VAL_INPUT_AVG) return pq_eotf(input_avg_i);
-    if (value == VAL_HISTOGRAM_AVG) return pq_eotf(metered_histogram_average);
-    if (value == VAL_MATRIX_AVG) return pq_eotf(metered_matrix_average);
-    if (value == VAL_MATRIX_MIX) return metered_matrix_blend;
-    if (value == VAL_EXPOSURE_EV) return exposure_ev;
-    if (value == VAL_EXPOSED_MAX) return pq_eotf(exposed_max_i);
-    return 0.0;
-}
-
-bool metrics_row_visible(int slot, int metering) {
-    return metering >= METRICS_ROWS[slot].metering;
-}
-
-int metrics_row_count(int metering) {
-    int count = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (metrics_row_visible(slot, metering)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-int metrics_row_slot(int position, int metering) {
-    int visible = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (!metrics_row_visible(slot, metering)) {
-            continue;
-        }
-        if (visible == position) {
-            return slot;
-        }
-        visible++;
-    }
-    return 0;
-}
-
-// MAX:10000.00 fills a row. Signed EV is limited to 64 stops in magnitude.
-const uint PREVIEW_METRICS_CHARACTERS =
-    uint(preview_metrics_glyphs.length() / preview_metrics_widths.length());
-
-// Write a signed decimal with two fractional digits and return the next slot.
-uint write_metric_number(uint cursor, float value) {
-    uint hundredths = number_fixed_value(value);
-    uint whole = hundredths / 100u;
-    uint fraction = hundredths % 100u;
-    if (value < 0.0 && hundredths != 0u) {
-        preview_metrics_glyphs[cursor++] = FONT_MINUS;
-    }
-
-    uint digits = integer_digit_count(whole);
-    cursor += digits;
-    for (uint digit = 1u; digit <= digits; digit++) {
-        preview_metrics_glyphs[cursor - digit] = FONT_DIGITS[whole % 10u];
-        whole /= 10u;
-    }
-    preview_metrics_glyphs[cursor++] = FONT_DOT;
-    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction / 10u];
-    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction % 10u];
-    return cursor;
-}
-
-float prepare_metric_row(uint row, int count, int metering) {
-    uint start = row * PREVIEW_METRICS_CHARACTERS;
-    uint cursor = start;
-    if (int(row) < count) {
-        MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.x);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
-        preview_metrics_glyphs[cursor++] = FONT_COLON;
-        // The selected average uses raw PQ zero for a missing measurement.
-        if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-        } else {
-            cursor = write_metric_number(cursor, metrics_row_value(entry.value));
-        }
-    }
-
-    float width = float(cursor - start) * (CHAR_W + SPACING);
-    while (cursor < start + PREVIEW_METRICS_CHARACTERS) {
-        preview_metrics_glyphs[cursor++] = FONT_SPACE;
-    }
-    return width;
-}
-
-shared float row_widths[METRICS_ROW_SLOTS];
-
-void prepare_preview_metrics(uint index) {
-    int metering = int(enable_metering);
-    int count = metrics_row_count(metering);
-    if (index < uint(METRICS_ROW_SLOTS)) {
-        float width = prepare_metric_row(index, count, metering);
-        row_widths[index] = width;
-        preview_metrics_widths[index] = width;
-    }
-    barrier();
-    if (index == 0u) {
-        float width = 0.0;
-        for (int row = 0; row < count; row++) {
-            width = max(width, row_widths[row]);
-        }
-        preview_metrics_count = uint(count);
-        preview_metrics_max_width = width;
-    }
-}
-
-void hook() {
-    // One 256-lane workgroup covers the entire plot.
-    uint index = gl_LocalInvocationIndex;
-    if (index < PREVIEW_HISTOGRAM_SIZE) {
-        prepare_preview_histogram_bin(index);
-    }
-    prepare_preview_curve_column(index);
-    prepare_preview_metrics(index);
-}
 
 //!HOOK OUTPUT
 //!BIND HOOKED
