@@ -4799,7 +4799,7 @@ const float PAD = 2.0;
 const float SCALE = 4.0;
 const float LINE_H = CHAR_H + 2.0;
 const float GAP = 6.0 * SCALE;
-const vec4 PREVIEW_PANEL_BACKGROUND = vec4(0.0, 0.0, 0.0, 0.9);
+const vec4 PREVIEW_PANEL_BACKGROUND = vec4(0.0, 0.0, 0.0, 0.95);
 const vec3 PREVIEW_REFERENCE_COLOR = vec3(1.0, 0.78, 0.12);
 
 // Cyan bars show the exposed frame distribution with logarithmic height.
