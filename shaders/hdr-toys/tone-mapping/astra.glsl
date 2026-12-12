@@ -1490,19 +1490,12 @@ void publish_matrix_average(uint tid) {
     publish_averages(average, METERING_MATRIX_WEIGHT);
 }
 
-uint find_percentile_bin(
-    uvec4 counts,
-    uint first,
-    uint cumulative,
-    uint target
-) {
-    for (uint i = 0u; i < METERING_BINS_PER_THREAD; i++) {
-        cumulative += counts[i];
-        if (cumulative >= target) {
-            return first + i;
-        }
-    }
-    return first + METERING_BINS_PER_THREAD - 1u;
+// A block owns four consecutive bins. The first bin reaching the target
+// is preceded by exactly as many cumulative counts below it. Strict
+// comparison keeps one-based ranks correct across empty bins.
+uint find_percentile_bin(uint first, uvec3 cumulative, uint target) {
+    uvec3 below = uvec3(lessThan(cumulative, uvec3(target)));
+    return first + below.x + below.y + below.z;
 }
 
 // Round up to a one-based rank with a minimum of one.
@@ -1517,58 +1510,27 @@ void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
     if (tid == 0u) {
         metered_histogram_count = total;
     }
-    // Every accepted region has samples, so exactly one thread owns each rank.
-    uint black_target = percentile_target(
-        total,
-        METERING_BLACK_PERCENTILE
-    );
-    uint white_target = percentile_target(
-        total,
-        METERING_WHITE_PERCENTILE
-    );
-    uint median_target = percentile_target(
-        total,
-        METERING_MEDIAN_PERCENTILE
-    );
-    uint diffuse_white_target = percentile_target(
-        total,
-        METERING_DIFFUSE_WHITE_PERCENTILE
-    );
-    if (cumulative_before < black_target && cumulative >= black_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            black_target
-        );
-        metered_min_i = index << 2u;
+    // Each rank belongs to one block, including when several ranks coincide.
+    uint x = cumulative_before + counts.x;
+    uint y = x + counts.y;
+    uvec3 prefix = uvec3(x, y, y + counts.z);
+    uint black = percentile_target(total, METERING_BLACK_PERCENTILE);
+    uint white = percentile_target(total, METERING_WHITE_PERCENTILE);
+    uint median = percentile_target(total, METERING_MEDIAN_PERCENTILE);
+    uint diffuse = percentile_target(total, METERING_DIFFUSE_WHITE_PERCENTILE);
+    if (cumulative_before < black && black <= cumulative) {
+        metered_min_i = find_percentile_bin(first, prefix, black) << 2u;
     }
-    if (cumulative_before < white_target && cumulative >= white_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            white_target
-        );
+    if (cumulative_before < white && white <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, white);
         metered_max_i = min((index << 2u) + 3u, uint(METERING_CODE_SCALE));
     }
-    if (cumulative_before < median_target && cumulative >= median_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            median_target
-        );
+    if (cumulative_before < median && median <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, median);
         metered_median_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
-    if (cumulative_before < diffuse_white_target &&
-        cumulative >= diffuse_white_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            diffuse_white_target
-        );
+    if (cumulative_before < diffuse && diffuse <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, diffuse);
         metered_diffuse_white_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
 }
