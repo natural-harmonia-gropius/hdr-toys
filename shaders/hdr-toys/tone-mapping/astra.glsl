@@ -1247,6 +1247,9 @@ const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
 const float METERING_MATRIX_WEIGHT = 0.50;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
+const vec2 METERING_MATRIX_CENTER_RADII = vec2(1.10, 0.95);
+const float METERING_MATRIX_CENTER_FALLOFF = 2.5;
+const float METERING_MATRIX_BRIGHT_EVIDENCE = 0.75;
 const float METERING_MATRIX_DIFFERENCE_MIN = 36 * JND;
 const float METERING_MATRIX_DIFFERENCE_MAX = 144 * JND;
 const float METERING_MATRIX_SPREAD_MIN = 48 * JND;
@@ -1380,12 +1383,43 @@ float matrix_zone_neighbor_difference(uint index, float value, uvec4 bounds) {
     return difference / float(max(count, 1u));
 }
 
-float matrix_difference_confidence(float difference) {
-    return smoothstep(
+float matrix_center_emphasis(uvec2 zone, uvec4 bounds) {
+    // Scale in active-picture coordinates. The wider axis follows the
+    // oriented grid, and the fourth-power falloff keeps the thirds near peak.
+    vec2 position = (vec2(zone - bounds.xz) + 0.5) / vec2(bounds.yw - bounds.xz);
+    vec2 centered = (2.0 * position - vec2(1.0)) / METERING_MATRIX_CENTER_RADII;
+    float radius_squared = dot(centered, centered);
+    return exp2(-METERING_MATRIX_CENTER_FALLOFF * radius_squared * radius_squared);
+}
+
+float matrix_subject_evidence(float delta) {
+    float contrast = smoothstep(
         METERING_MATRIX_DIFFERENCE_MIN,
         METERING_MATRIX_DIFFERENCE_MAX,
-        difference
+        abs(delta)
     );
+    // Limit the extra emphasis on bright windows and lights. Both signs
+    // share the same baseline and meet at zero contrast.
+    return delta > 0.0 ? METERING_MATRIX_BRIGHT_EVIDENCE * contrast : contrast;
+}
+
+float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
+    // Mixed zones and isolated outliers are less reliable than coherent image
+    // regions, but neither can be discarded completely.
+    float spread_reliability = 1.0 - 0.5 * smoothstep(
+        METERING_MATRIX_SPREAD_MIN,
+        METERING_MATRIX_SPREAD_MAX,
+        metered_zone_spread[index]
+    );
+    float neighbor_difference = matrix_zone_neighbor_difference(
+        index, zone_average, bounds
+    );
+    float coherence_reliability = 1.0 - 0.5 * smoothstep(
+        METERING_MATRIX_COHERENCE_MIN,
+        METERING_MATRIX_COHERENCE_MAX,
+        neighbor_difference
+    );
+    return spread_reliability * coherence_reliability;
 }
 
 vec2 matrix_zone_partial(uint index, float reference_average) {
@@ -1400,33 +1434,11 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
     }
 
     float zone_average = metered_zone_average[index];
-    float zone_spread = metered_zone_spread[index];
-    vec2 position = (vec2(zone - bounds.xz) + 0.5) / vec2(bounds.yw - bounds.xz);
-    vec2 centered = 2.0 * position - vec2(1.0);
-    float center_emphasis = exp2(-2.0 * dot(centered, centered));
-    float difference = abs(zone_average - reference_average);
-    float subject_evidence = matrix_difference_confidence(difference);
-    float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE *
-                           center_emphasis *
-                           mix(0.5, 1.0, subject_evidence);
-
-    // Mixed zones and isolated outliers are less reliable than coherent image
-    // regions, but neither can be discarded completely.
-    float spread_reliability = 1.0 - 0.5 * smoothstep(
-        METERING_MATRIX_SPREAD_MIN,
-        METERING_MATRIX_SPREAD_MAX,
-        zone_spread
-    );
-    float neighbor_difference = matrix_zone_neighbor_difference(
-        index, zone_average, bounds
-    );
-    float coherence_reliability = 1.0 - 0.5 * smoothstep(
-        METERING_MATRIX_COHERENCE_MIN,
-        METERING_MATRIX_COHERENCE_MAX,
-        neighbor_difference
-    );
-    float weight = spatial_weight * spread_reliability *
-                   coherence_reliability;
+    float emphasis = matrix_center_emphasis(zone, bounds);
+    float evidence = matrix_subject_evidence(zone_average - reference_average);
+    float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE * emphasis *
+                           mix(0.5, 1.0, evidence);
+    float weight = spatial_weight * matrix_zone_reliability(index, zone_average, bounds);
     return vec2(zone_average * weight, weight);
 }
 
