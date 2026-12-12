@@ -1785,65 +1785,87 @@ bool dsm_updating() {
     return dsm_operation == HISTORY_RESET || dsm_operation == HISTORY_UPDATE;
 }
 
-void dsm_prepare(FrameContext frame) {
-    dsm_operation = HISTORY_HOLD;
-    dsm_bad_history = 0u;
-    if (!frame.valid_pts) {
-        dsm_operation = HISTORY_INVALIDATE;
-        dsm_valid = 0u;
-        dsm_clear_response(frame);
-        return;
-    }
-    // Region changes include a switch between diagnostic and output roles.
-    // A new observation model must not inherit a posterior built from
-    // imputed matrix values, different spatial filtering or a different crop.
-    if (metered_region_changed > 0u || dsm_matrix_observed != metered_scene_matrix ||
-        dsm_spatial_level != uint(spatial_stable_level)) {
-        dsm_valid = 0u;
-    }
-    dsm_matrix_observed = metered_scene_matrix;
-    dsm_spatial_level = uint(spatial_stable_level);
-    TemporalStep step = evaluate_temporal_step(
-        frame, dsm_valid > 0u, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP, DSM_PTS_EPSILON
-    );
-    // BIND supplies the current histogram even when only preview requests it.
-    // The metadata pass invalidates history when this pass is skipped.
-    if (metered_histogram_count == 0u || !dsm_finite(metered_histogram_average) ||
-        metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
-        dsm_clear_response(frame);
-        return;
-    }
-    dsm_z = dsm_observation();
+bool dsm_observation_available() {
+    return metered_histogram_count > 0u && dsm_finite(metered_histogram_average) &&
+           metered_histogram_average >= 0.0 && metered_histogram_average <= 1.0;
+}
+
+// A different active region, matrix source or spatial filter starts a new model.
+bool dsm_model_matches() {
+    return metered_region_changed == 0u && dsm_matrix_observed == metered_scene_matrix &&
+           dsm_spatial_level == uint(spatial_stable_level);
+}
+
+bool dsm_posterior_valid() {
+    return dsm_count > 0u && dsm_count <= DSM_CAPACITY && dsm_bank <= 1u &&
+           dsm_finite(dsm_accepted_age) && dsm_accepted_age >= 0.0;
+}
+
+uint dsm_history_action(TemporalStep step, bool same_observation, bool posterior_valid) {
     // Replacing a paused clip can reuse both its PTS and the storage buffers.
-    // Only an identical observation can replay the latched response.
-    if (step.event == TIME_REPEAT && all(equal(dsm_z, dsm_last_observation))) {
+    if (step.event == TIME_REPEAT && same_observation) return HISTORY_HOLD;
+    if (step.event != TIME_ADVANCE || !dsm_finite(step.elapsed) || !posterior_valid) {
+        return HISTORY_RESET;
+    }
+    return HISTORY_UPDATE;
+}
+
+struct DsmUpdate {
+    float log_outlier;
+    vec4 precision_step;
+    vec4 information_step;
+};
+
+DsmUpdate dsm_observation_update(vec4 z) {
+    float log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
+        vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
+        z * z / DSM_OUTLIER_VARIANCE
+    );
+    vec4 a = 1.0 / (1.0 + z * z / DSM_DIFFUSION_SCALE_SQUARED);
+    vec4 derivative = -2.0 * z * a * a / DSM_DIFFUSION_SCALE_SQUARED;
+    // omega=sigma²/2: prec += a/sigma², information += a*z/sigma²-a'.
+    return DsmUpdate(log_outlier, a / DSM_SIGMA_SQUARED,
+                     (a * z / DSM_SIGMA_SQUARED) - derivative);
+}
+
+float dsm_log_cut_prior(float elapsed) {
+    float h = elapsed / DSM_SHOT_SECONDS;
+    float hazard = h < 0.001 ? h * (1.0 - h * 0.5 + h * h / 6.0)
+                              : 1.0 - exp(-h);
+    return log(max(hazard, 1e-12));
+}
+
+void dsm_prepare(FrameContext frame) {
+    dsm_bad_history = 0u;
+    bool compatible = dsm_model_matches();
+    if (!frame.valid_pts || !dsm_observation_available()) {
+        // A missing sample clears the response. A clock or model change
+        // also discards the posterior before the next usable observation.
+        bool discard_history = !frame.valid_pts || !compatible;
+        dsm_operation = discard_history ? HISTORY_INVALIDATE : HISTORY_HOLD;
+        if (discard_history) dsm_valid = 0u;
+        dsm_clear_response(frame);
         return;
     }
-    dsm_clear_response(frame);
-    dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
-        vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
-        dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
+    TemporalStep step = evaluate_temporal_step(
+        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts),
+        DSM_MAX_GAP, DSM_PTS_EPSILON
     );
-    vec4 a = 1.0 / (1.0 + dsm_z * dsm_z / DSM_DIFFUSION_SCALE_SQUARED);
-    vec4 derivative = -2.0 * dsm_z * a * a / DSM_DIFFUSION_SCALE_SQUARED;
-    // omega=sigma²/2: prec += a/sigma², information += a*z/sigma²-a'.
-    dsm_precision_step = a / DSM_SIGMA_SQUARED;
-    dsm_information_step = a * dsm_z / DSM_SIGMA_SQUARED - derivative;
+    dsm_z = dsm_observation();
+    dsm_operation = dsm_history_action(
+        step, all(equal(dsm_z, dsm_last_observation)), dsm_posterior_valid()
+    );
+    if (!dsm_updating()) return;
+
     dsm_dt = step.elapsed;
-    bool corrupt = dsm_valid > 0u && (dsm_count == 0u ||
-                   dsm_count > DSM_CAPACITY || dsm_bank > 1u ||
-                   !dsm_finite(dsm_dt) || !dsm_finite(dsm_accepted_age) ||
-                   dsm_accepted_age < 0.0);
-    bool reset = step.event != TIME_ADVANCE || corrupt;
-    dsm_operation = reset ? HISTORY_RESET : HISTORY_UPDATE;
+    bool reset = dsm_operation == HISTORY_RESET;
     dsm_old_count = reset ? 0u : dsm_count;
     dsm_read_bank = reset ? 0u : dsm_bank;
-    if (!reset) {
-        float h = dsm_dt / DSM_SHOT_SECONDS;
-        float hazard = h < 0.001 ? h * (1.0 - h * 0.5 + h * h / 6.0)
-                                   : 1.0 - exp(-h);
-        dsm_log_hazard = log(max(hazard, 1e-12));
-    }
+    if (!reset) dsm_log_hazard = dsm_log_cut_prior(dsm_dt);
+    DsmUpdate update = dsm_observation_update(dsm_z);
+    dsm_log_outlier = update.log_outlier;
+    dsm_precision_step = update.precision_step;
+    dsm_information_step = update.information_step;
 }
 
 float dsm_predictive(vec4 prec, vec4 information) {
@@ -1950,16 +1972,26 @@ void dsm_mass_terms(uint index) {
     }
 }
 
-void dsm_publish_scene_response(float log_bayes, float log_total) {
-    scene_change_log_bayes = log_bayes;
-    float accepted_age = dsm_accepted_age + dsm_dt;
+struct DsmPosterior {
+    float log_bayes;
+    float log_total;
+    float log_kept;
+};
+
+struct DsmResponse {
+    float log_bayes;
+    float strength;
+    bool hard_cut;
+};
+
+DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     float short_mass = 0.0;
     float confirmed_mass = 0.0;
     // At low frame rates, allow the next observation to confirm a cut.
     float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
         if (dsm_ages[i] <= confirmation_window + DSM_PTS_EPSILON) {
-            float mass = exp(dsm_logits[i] - log_total);
+            float mass = exp(dsm_logits[i] - posterior.log_total);
             if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
                 short_mass += mass;
             }
@@ -1971,15 +2003,15 @@ void dsm_publish_scene_response(float log_bayes, float log_total) {
             }
         }
     }
-    scene_fast_strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
+    float strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
-    scene_hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY ? 1u : 0u;
-    dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
+    bool hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY;
+    return DsmResponse(posterior.log_bayes, strength, hard_cut);
 }
 
-void dsm_finalize_posterior() {
+DsmPosterior dsm_finalize_posterior() {
     // Compare the old mixture's predictive evidence with the new hypothesis.
     // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
     float old_largest = dsm_logits[dsm_selected[1]];
@@ -2001,10 +2033,7 @@ void dsm_finalize_posterior() {
     float total = old_total * exp(old_largest - largest) +
                   exp(new_logit - largest);
     float log_total = largest + log(total);
-    dsm_publish_scene_response(log_bayes, log_total);
-
-    float kept = sums.y;
-    dsm_log_kept = largest + log(kept);
+    return DsmPosterior(log_bayes, log_total, largest + log(sums.y));
 }
 
 void dsm_write(uint index) {
@@ -2025,10 +2054,31 @@ void dsm_write(uint index) {
     dsm_information[target] = information + dsm_information_step;
 }
 
+// Publish only after all lanes have written the new bank.
+void dsm_commit_history(FrameContext frame, float accepted_age) {
+    dsm_bank = 1u - dsm_read_bank;
+    dsm_count = dsm_next_count;
+    dsm_last_pts = floatBitsToUint(frame.pts);
+    dsm_last_observation = dsm_z;
+    dsm_accepted_age = accepted_age;
+    dsm_matrix_observed = metered_scene_matrix;
+    dsm_spatial_level = uint(spatial_stable_level);
+    dsm_valid = 1u;
+}
+
+void dsm_publish_scene_response(FrameContext frame, DsmResponse response) {
+    scene_change_log_bayes = response.log_bayes;
+    scene_fast_strength = response.strength;
+    scene_hard_cut = uint(response.hard_cut);
+    scene_observation_pts = floatBitsToUint(frame.pts);
+    scene_observation_valid = 1u;
+}
+
 void hook() {
     uint tid = gl_LocalInvocationIndex;
+    FrameContext frame = read_frame_context();
     if (tid == 0u) {
-        dsm_prepare(read_frame_context());
+        dsm_prepare(frame);
         if (dsm_updating()) {
             dsm_prepare_new_hypothesis();
         }
@@ -2049,15 +2099,20 @@ void hook() {
         dsm_mass_terms(tid);
     }
     barrier();
+    DsmResponse response = DsmResponse(0.0, 0.0, false);
+    float accepted_age = 0.0;
     if (tid == 0u) {
         if (dsm_bad_history > 0u) {
             dsm_operation = HISTORY_RESET;
         }
         if (dsm_operation == HISTORY_RESET) {
             dsm_next_count = 1u;
-            dsm_accepted_age = 0.0;
         } else {
-            dsm_finalize_posterior();
+            DsmPosterior posterior = dsm_finalize_posterior();
+            dsm_log_kept = posterior.log_kept;
+            accepted_age = dsm_accepted_age + dsm_dt;
+            response = dsm_scene_response(posterior, accepted_age);
+            if (response.hard_cut) accepted_age = 0.0;
         }
     }
     barrier();
@@ -2065,12 +2120,8 @@ void hook() {
     memoryBarrierBuffer();
     barrier();
     if (tid == 0u) {
-        dsm_bank = 1u - dsm_read_bank;
-        dsm_count = dsm_next_count;
-        dsm_last_pts = scene_observation_pts;
-        dsm_last_observation = dsm_z;
-        dsm_valid = 1u;
-        scene_observation_valid = 1u;
+        dsm_commit_history(frame, accepted_age);
+        dsm_publish_scene_response(frame, response);
     }
 }
 
