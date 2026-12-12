@@ -252,11 +252,13 @@
 //!VAR uint exposure_protection_valid
 //!VAR uint exposure_protection_run
 //!VAR float exposure_previous_target
-//!VAR float exposure_previous_manual_ev
+//!VAR vec4 previous_exposure_controls
+//!VAR uvec4 previous_metering_controls
+//!VAR vec2 previous_temporal_controls
 //!VAR float curve_temporal_values[1024]
 //!VAR float curve_display_values[1024]
-//!VAR vec4 curve_previous_shape_controls
-//!VAR vec4 curve_previous_output_controls
+//!VAR vec4 previous_shape_controls
+//!VAR vec4 previous_output_controls
 //!VAR float curve_temporal_alpha
 //!VAR uint curve_temporal_reset
 //!VAR uint curve_temporal_bypass
@@ -2111,6 +2113,10 @@ const uint SOURCE_SCENE_AVG = 6u;
 const uint SOURCE_MEASURED = 7u;
 const uint SOURCE_DERIVED = 8u;
 
+bool is_dynamic_source(uint source) {
+    return source == SOURCE_PQ_Y || source == SOURCE_SCENE_RGB || source == SOURCE_SCENE_AVG;
+}
+
 struct Metric {
     float value;
     uint source;
@@ -2616,25 +2622,47 @@ void record_curve_temporal_pts() {
     curve_temporal_valid = 1u;
 }
 
-// A user edit can change the target curve during a redraw at the same PTS.
-void invalidate_curve_on_control_change() {
+// PTS identifies a video frame, not the user's rendering controls. Compare
+// before either history can take its same-PTS shortcut. Preview-only controls
+// never invalidate the output. Each measurement pass owns its observation clock.
+void synchronize_output_controls() {
+    vec4 exposure = vec4(exposure_value, auto_exposure_anchor,
+                         auto_exposure_limit_negative, auto_exposure_limit_positive);
+    uvec4 metering = uvec4(enable_metering, force_metering, auto_exposure_limit_input,
+                           uint(spatial_stable_level));
+    vec2 temporal = vec2(temporal_stable_duration, float(temporal_stable_scene_change));
     vec4 shape = vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot);
     vec4 output_controls = vec4(contrast_bias, reference_white, contrast_ratio, exposure_value_offset);
-    if (any(notEqual(shape, curve_previous_shape_controls)) ||
-        any(notEqual(output_controls, curve_previous_output_controls))) {
-        curve_previous_shape_controls = shape;
-        curve_previous_output_controls = output_controls;
+
+    // Reference white affects both the exposure anchor and the curve.
+    // Compensation and curve edits only affect the displayed mapping.
+    bool reset_exposure = any(notEqual(exposure, previous_exposure_controls)) ||
+                          any(notEqual(metering, previous_metering_controls)) ||
+                          any(notEqual(temporal, previous_temporal_controls)) ||
+                          reference_white != previous_output_controls.y;
+    bool reset_curve = reset_exposure || any(notEqual(shape, previous_shape_controls)) ||
+                       any(notEqual(output_controls, previous_output_controls));
+    if (reset_exposure) {
+        exposure_temporal_valid = 0u;
+        invalidate_exposure_protection();
+    }
+    if (reset_curve) {
         curve_temporal_valid = 0u;
     }
+    previous_exposure_controls = exposure;
+    previous_metering_controls = metering;
+    previous_temporal_controls = temporal;
+    previous_shape_controls = shape;
+    previous_output_controls = output_controls;
 }
 
-void prepare_curve_temporal(bool exposure_protected, OutputSceneResponse scene) {
-    invalidate_curve_on_control_change();
+void prepare_curve_temporal(bool direct, bool exposure_protected, OutputSceneResponse scene) {
     curve_temporal_reset = 1u;
     curve_temporal_bypass = 0u;
 
-    if (!finite_float(PTS)) {
-        // Keep reset active on invalid PTS and on the next finite-PTS frame.
+    if (direct || !finite_float(PTS)) {
+        // Dynamic metadata owns this frame. Never seed a later measured
+        // curve from it. Invalid timestamps also require a fresh baseline.
         // Reset paths overwrite curve values without reading alpha.
         curve_temporal_valid = 0u;
         return;
@@ -2727,9 +2755,22 @@ ExposureResult resolve_exposure(ResolvedMetering metrics, OutputSceneResponse sc
     bool measured_auto = mode == EXPOSURE_AUTO_MEASURED;
     bool automatic = measured_auto || mode == EXPOSURE_AUTO_METADATA;
     float target_ev = automatic ? calculate_auto_exposure(metrics) : exposure_value;
-    ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
-    ExposureDecision decision = protect_auto_exposure(step, target_ev, automatic, scene);
-    prepare_curve_temporal(decision.protected_frame, scene);
+    // Authored frame averages bypass both the exposure filter and flash
+    // protection. A dynamic peak also owns the curve when no average exists.
+    bool direct_ev = mode == EXPOSURE_AUTO_METADATA;
+    bool direct_curve = direct_ev || is_dynamic_source(metrics.maximum.source) ||
+                        is_dynamic_source(metrics.max_rgb.source);
+    ExposureDecision decision;
+    if (!measured_auto) {
+        // Neither manual nor missing exposure is a baseline for live metering.
+        exposure_temporal_valid = 0u;
+        invalidate_exposure_protection();
+        decision = ExposureDecision(finite_float(target_ev) ? target_ev : 0.0, false);
+    } else {
+        ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
+        decision = protect_auto_exposure(step, target_ev, automatic, scene);
+    }
+    prepare_curve_temporal(direct_curve, decision.protected_frame, scene);
 
     // Apply compensation after smoothing so it stays out of automatic history.
     float final_ev = clamp(
@@ -2767,7 +2808,7 @@ vec3 metric_label_color(uint source) {
     if (source == SOURCE_DEFAULT || source == SOURCE_MASTERING || source == SOURCE_MAX_CLL) {
         return vec3(0.352118, 0.507048, 0.945170);
     }
-    if (source == SOURCE_PQ_Y || source == SOURCE_SCENE_RGB || source == SOURCE_SCENE_AVG) {
+    if (is_dynamic_source(source)) {
         return vec3(0.582406, 0.382997, 0.937753);
     }
     return vec3(1.0);
@@ -2832,12 +2873,7 @@ void publish_output_lightness_range() {
 }
 
 void update_metering_metadata() {
-    // A manual override can change or end while paused at the same PTS.
-    if (exposure_value != exposure_previous_manual_ev) {
-        exposure_previous_manual_ev = exposure_value;
-        exposure_temporal_valid = 0u;
-        curve_temporal_valid = 0u;
-    }
+    synchronize_output_controls();
     bool temporal = temporal_stable_duration > 0.0;
     // Preview can request measurements independently of the output source.
     bool measured = measured_metering_enabled();
