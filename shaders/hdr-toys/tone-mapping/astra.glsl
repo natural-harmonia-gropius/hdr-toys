@@ -3233,9 +3233,10 @@ float evaluate_tone_curve(float x) {
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
 // The reverse LUT uses x = a_index + 65*b_index and rows 65..193 for Jhk.
 // Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
-// ratios. Row 194 stores 1024 neutral-curve samples at J = index / 1023.
+// ratios. Row 194 dispatches 1024 curve samples at J = index / 1023.
+// The curve lives in the FP32 display buffer, independent of atlas precision.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
-// tone mapping, highlight lightness, vectorscope and histogram passes in sync.
+// tone mapping, highlight lightness and vectorscope passes in sync.
 // Size the CURVE_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
@@ -3349,15 +3350,10 @@ float stabilize_curve_value(int index, float target) {
     return value;
 }
 
-void generate_curve_lut(ivec2 atlas_position) {
-    int index = atlas_position.x;
+void generate_curve_lut(int index) {
     float coordinate = float(index) / float(CURVE_SIZE - 1);
-    float value = stabilize_curve_value(index, evaluate_tone_curve(coordinate));
-    // Only chroma contrast reads full-precision display samples for the slope.
-    if (contrast_bias != 0.0) {
-        curve_display_values[index] = value;
-    }
-    store_atlas(atlas_position, vec3(value, 0.0, 0.0));
+    // Protected frames display the target while preserving the previous history.
+    curve_display_values[index] = stabilize_curve_value(index, evaluate_tone_curve(coordinate));
 }
 
 void generate_lut_atlas_texel(ivec2 atlas_position) {
@@ -3371,7 +3367,7 @@ void generate_lut_atlas_texel(ivec2 atlas_position) {
     } else if (atlas_position.y < CURVE_ROW) {
         generate_LAB_to_RGB_lut(atlas_position);
     } else if (atlas_position.x < CURVE_SIZE) {
-        generate_curve_lut(atlas_position);
+        generate_curve_lut(atlas_position.x);
     }
 }
 
@@ -3840,7 +3836,7 @@ void hook() {
 //!HOOK OUTPUT
 //!BIND METERED
 //!BIND METADATA
-//!BIND LUTS
+//!BIND CURVE_TEMPORAL
 //!BIND PREVIEW_HISTOGRAM
 //!BIND PREVIEW_METRICS
 //!SAVE EMPTY
@@ -3858,12 +3854,6 @@ void hook() {
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
-
-const int PREVIEW_FORWARD_LUT_SIZE = 65;
-const int PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE = 129;
-const int PREVIEW_CURVE_ROW = PREVIEW_FORWARD_LUT_SIZE +
-                              PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE;
-const int PREVIEW_CURVE_SIZE = 1024;
 
 const float m1 = 2610.0 / 4096.0 / 4.0;
 const float m2 = 2523.0 / 4096.0 * 128.0;
@@ -3911,22 +3901,12 @@ float J_to_I(float J) {
 // give slightly different results for gray pixels because their a/b
 // components can be nonzero.
 float sample_preview_curve_j(float coordinate) {
-    float position = clamp(coordinate, 0.0, 1.0) *
-                     float(PREVIEW_CURVE_SIZE - 1);
+    const int last = curve_display_values.length() - 1;
+    float position = clamp(coordinate, 0.0, 1.0) * float(last);
     int lower_index = int(floor(position));
-    int upper_index = min(lower_index + 1, PREVIEW_CURVE_SIZE - 1);
-    float weight = fract(position);
-    float lower_value = texelFetch(
-        LUTS_raw,
-        ivec2(lower_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    float upper_value = texelFetch(
-        LUTS_raw,
-        ivec2(upper_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    return LUTS_mul * mix(lower_value, upper_value, weight);
+    float lower = curve_display_values[lower_index];
+    float upper = curve_display_values[min(lower_index + 1, last)];
+    return lower + fract(position) * (upper - lower);
 }
 
 float preview_curve_pq(float pq_coordinate) {
@@ -4340,8 +4320,7 @@ const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
 const int RGB_TO_LAB_ROW = 0;
 const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const int CURVE_ROW = LAB_TO_RGB_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
-const int CURVE_SIZE = 1024;
+const int CURVE_SIZE = curve_display_values.length();
 const int RGB_TO_LAB_LUT = 0;
 const int LAB_TO_RGB_LUT = 1;
 
@@ -4527,11 +4506,12 @@ vec3 LAB_to_RGB(vec3 lab) {
 }
 
 float sample_tone_curve_lut(float x) {
-    float position = sanitize_bounded(x, 0.0, 1.0) *
-                     float(CURVE_SIZE - 1);
-    // Stay on the curve row's texel centers; the sampler interpolates only X.
-    vec2 coordinates = (vec2(position, float(CURVE_ROW)) + 0.5) / LUTS_size;
-    return LUTS_mul * textureLod(LUTS_raw, coordinates, 0.0).x;
+    const int last = CURVE_SIZE - 1;
+    float position = sanitize_bounded(x, 0.0, 1.0) * float(last);
+    int lower_index = int(floor(position));
+    float lower = curve_display_values[lower_index];
+    float upper = curve_display_values[min(lower_index + 1, last)];
+    return lower + fract(position) * (upper - lower);
 }
 
 float sample_tone_curve_slope(float x) {
@@ -4541,9 +4521,7 @@ float sample_tone_curve_slope(float x) {
     int upper_index = lower_index + 1;
     float weight = position - float(lower_index);
 
-    // Estimate the slope from the full-precision samples used to populate
-    // this frame's LUT. On protected frames these samples are the target, and
-    // the history still describes the prior curve.
+    // Estimate the slope from the same FP32 samples as the lightness lookup.
     float lower_value = curve_display_values[lower_index];
     float upper_value = curve_display_values[upper_index];
     float previous_value = lower_index > 0
