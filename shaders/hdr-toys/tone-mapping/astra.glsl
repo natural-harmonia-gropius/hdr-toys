@@ -205,7 +205,7 @@
 //!VAR uint metered_region_changed
 //!VAR uint metered_active_margins
 //!VAR uint metered_use_average
-//!VAR uint metered_collect_matrix
+//!VAR uint metered_observe_scene
 //!VAR uint metered_scene_matrix
 //!VAR uint metered_show_matrix
 //!STORAGE
@@ -685,10 +685,14 @@ bool measured_metering_enabled() {
 void publish_metering_policy(bool for_output) {
     bool full = enable_metering > 1u;
     bool preview = preview_metering > 0u;
-    bool scene_matrix = full && (!for_output || auto_exposure_anchor > 0.0);
+    bool show_matrix = preview && full;
+    bool observe_scene = temporal_stable_duration > 0.0 &&
+                         (temporal_stable_scene_change > 0u || preview);
+    // A diagnostic matrix must not change the output detector's features.
+    bool scene_matrix = observe_scene && full && (!for_output || auto_exposure_anchor > 0.0);
     metered_use_average = uint(for_output && full);
-    metered_show_matrix = uint(preview && full);
-    metered_collect_matrix = uint(scene_matrix || (preview && full));
+    metered_show_matrix = uint(show_matrix);
+    metered_observe_scene = uint(observe_scene);
     metered_scene_matrix = uint(scene_matrix);
     region_map_ready = 1u;
 }
@@ -1028,6 +1032,16 @@ float sample_matrix_metering(vec2 position) {
     ).x;
 }
 
+// D3D11 needs a uniform condition around workgroup barriers. Use only
+// shader parameters here. The map binding already excludes inactive output
+// frames unless diagnostics requested the map. Match the other matrix pass.
+bool matrix_collection_requested() {
+    bool preview = preview_metering > 0u;
+    bool scene = temporal_stable_duration > 0.0 && temporal_stable_scene_change > 0u;
+    bool automatic_or_scene = auto_exposure_anchor > 0.0 && (exposure_value == 0.0 || scene);
+    return enable_metering > 1u && (preview || automatic_or_scene);
+}
+
 void clear_zone_histogram(uint tid) {
     if (tid < MATRIX_ZONE_HISTOGRAM_SIZE) {
         zone_histogram[tid] = 0u;
@@ -1127,33 +1141,38 @@ void hook() {
     vec4 intensities;
     vec4 maxima;
     fetch_metering_quad(position, intensities, maxima);
+    // Clear both small shared arrays at the same unconditional barrier.
     clear_workgroup_histogram(tid);
     clear_zone_histogram(tid);
     barrier();
 
     uvec4 bounds = active_zone_bounds(metered_active_margins);
     bool keep_zone = metering_zone_inside_bounds(gl_WorkGroupID.xy, bounds);
+    bool collect_matrix = matrix_collection_requested();
     if (keep_zone) {
         // The RGB white point and intensity statistics cover the same picture.
         accumulate_workgroup_peak(maxima);
         accumulate_workgroup_histogram(intensities);
-        vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) /
-                             MATRIX_METERING_SIZE;
-        uint value_code = matrix_zone_value_code(sample_matrix_metering(zone_position));
-        atomicAdd(zone_histogram[matrix_zone_histogram_bin(value_code)],
-                  matrix_zone_packed_sample(value_code));
+        if (collect_matrix) {
+            vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) / MATRIX_METERING_SIZE;
+            uint value_code = matrix_zone_value_code(sample_matrix_metering(zone_position));
+            atomicAdd(zone_histogram[matrix_zone_histogram_bin(value_code)],
+                      matrix_zone_packed_sample(value_code));
+        }
     }
     barrier();
 
-    uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
-    if (tid == 0u) {
-        atomicMax(metered_max_rgb, smax_rgb);
-    }
     if (keep_zone) {
+        if (tid == 0u) {
+            atomicMax(metered_max_rgb, smax_rgb);
+        }
         merge_workgroup_histogram(tid);
     }
-    // All threads must reach the barriers, including those in excluded zones.
-    publish_matrix_zone(tid, zone_index, keep_zone);
+    // Only the uniform frame decision encloses the shared-memory scan.
+    if (collect_matrix) {
+        uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
+        publish_matrix_zone(tid, zone_index, keep_zone);
+    }
 }
 
 //!HOOK OUTPUT
@@ -1336,7 +1355,7 @@ float matrix_difference_confidence(float difference) {
 }
 
 vec2 matrix_zone_partial(uint index, float reference_average) {
-    if (metered_collect_matrix == 0u || index >= MATRIX_ZONE_COUNT) {
+    if (index >= MATRIX_ZONE_COUNT) {
         return vec2(0.0);
     }
 
@@ -1396,28 +1415,7 @@ void reduce_matrix_partials(uint tid, vec2 partial) {
     }
 }
 
-void publish_matrix_average(uint tid) {
-    if (tid != 0u) {
-        return;
-    }
-
-    bool matrix_available = matrix_partial[0].y > 0.0;
-    float matrix_average = matrix_available
-        ? matrix_partial[0].x / matrix_partial[0].y
-        : histogram_average;
-
-    // Increase matrix weight with matrix/histogram disagreement.
-    // Keep at least 25% histogram weight inside the same active region.
-    float difference = abs(matrix_average - histogram_average);
-    float matrix_confidence = matrix_difference_confidence(difference);
-    float matrix_weight = mix(
-        METERING_MATRIX_WEIGHT_MIN,
-        METERING_MATRIX_WEIGHT_MAX,
-        matrix_confidence
-    );
-    if (!matrix_available) {
-        matrix_weight = 0.0;
-    }
+void publish_averages(float matrix_average, float matrix_weight) {
     // Exposure uses the separate histogram and matrix averages below: each
     // branch solves and constrains its own EV before the EVs are blended.
     // The blended PQ average is published for reporting and the auto-exposure
@@ -1428,6 +1426,20 @@ void publish_matrix_average(uint tid) {
     metered_avg_i = pq_to_uint(
         mix(histogram_average, matrix_average, matrix_weight)
     );
+}
+
+void publish_matrix_average(uint tid) {
+    if (tid != 0u) return;
+    if (!(matrix_partial[0].y > 0.0)) {
+        publish_averages(histogram_average, 0.0);
+        return;
+    }
+    // Increase matrix weight with disagreement, retaining at least 25%
+    // histogram weight inside the same active region.
+    float average = matrix_partial[0].x / matrix_partial[0].y;
+    float confidence = matrix_difference_confidence(abs(average - histogram_average));
+    float weight = mix(METERING_MATRIX_WEIGHT_MIN, METERING_MATRIX_WEIGHT_MAX, confidence);
+    publish_averages(average, weight);
 }
 
 uint find_percentile_bin(
@@ -1542,10 +1554,20 @@ void reduce_histogram_average(
     barrier();
 }
 
+// D3D11 needs a uniform condition around workgroup barriers. Use only
+// shader parameters here. The map binding already excludes inactive output
+// frames unless diagnostics requested the map. Match the other matrix pass.
+bool matrix_collection_requested() {
+    bool preview = preview_metering > 0u;
+    bool scene = temporal_stable_duration > 0.0 && temporal_stable_scene_change > 0u;
+    bool automatic_or_scene = auto_exposure_anchor > 0.0 && (exposure_value == 0.0 || scene);
+    return enable_metering > 1u && (preview || automatic_or_scene);
+}
+
 void refine_average_with_matrix(uint tid) {
     // All invocations must participate in the shared-memory barriers.
     vec2 partial = matrix_zone_partial(tid, histogram_average);
-    if (metered_show_matrix > 0u && tid < MATRIX_ZONE_COUNT) {
+    if (preview_metering > 0u && tid < MATRIX_ZONE_COUNT) {
         // Publish weights separately; zone spreads remain read-only in this pass.
         metered_zone_preview_weight[tid] = partial.y;
     }
@@ -1562,7 +1584,12 @@ void reduce_metering_statistics() {
 
     reduce_histogram_average(tid, first, counts);
     publish_histogram_statistics(tid, first, counts);
-    refine_average_with_matrix(tid);
+    if (matrix_collection_requested()) {
+        refine_average_with_matrix(tid);
+    } else if (tid == 0u) {
+        // Replace last frame's matrix result. No zone array is read on this path.
+        publish_averages(histogram_average, 0.0);
+    }
 }
 
 void hook() { reduce_metering_statistics(); }
@@ -1576,7 +1603,7 @@ void hook() { reduce_metering_statistics(); }
 //!WIDTH 32
 //!HEIGHT 1
 //!COMPUTE 32 1 32 1
-//!WHEN temporal_stable_duration 0 >
+//!WHEN temporal_stable_duration 0 > temporal_stable_scene_change preview_metering + *
 //!DESC metering (scene adaptation)
 
 // Online changepoint detection with diffusion score matching (DSM) and a
@@ -1704,8 +1731,7 @@ void dsm_prepare() {
     dsm_clear_response();
 
     // BIND supplies the current histogram even when only preview requests it.
-    // The metadata pass invalidates history if temporal processing is off
-    // or neither normal output nor preview requests a measurement.
+    // The metadata pass invalidates history when this pass is skipped.
     if (metered_histogram_count == 0u || !dsm_finite(metered_histogram_average) ||
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
         return;
@@ -2466,18 +2492,24 @@ void invalidate_exposure_protection() {
     exposure_protection_run = 0u;
 }
 
-void invalidate_inactive_metering_history(bool metering_requested, bool temporal_enabled) {
-    if (!metering_requested) {
+// REGION_HISTORY starts zeroed, including on a first frame without a map.
+// Consume each observation once. Clear the response when the detector was
+// skipped, so an obsolete posterior or a same-PTS cut cannot leak through.
+bool consume_output_observation() {
+    bool map_ready = region_map_ready > 0u;
+    region_map_ready = 0u;
+    if (!map_ready) {
         region_valid = 0u;
     }
-    if (!temporal_enabled || !metering_requested) {
+    if (!map_ready || metered_observe_scene == 0u) {
         dsm_valid = 0u;
         dsm_clear_response();
     }
+    return map_ready && region_for_output > 0u;
 }
 
-OutputSceneResponse read_output_scene_response(bool temporal_metering) {
-    bool current = temporal_metering && temporal_stable_scene_change > 0u &&
+OutputSceneResponse read_output_scene_response(bool measured) {
+    bool current = measured && temporal_stable_scene_change > 0u &&
                    scene_observation_valid > 0u && finite_float(PTS) &&
                    abs(PTS - uintBitsToFloat(scene_observation_pts)) <=
                        EXPOSURE_PTS_EPSILON;
@@ -2899,13 +2931,8 @@ void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
 
 void update_metering_metadata() {
     synchronize_output_controls();
-    bool temporal = temporal_stable_duration > 0.0;
-    // REGION_HISTORY starts zeroed, including the first frame without a map.
-    bool map_ready = region_map_ready > 0u;
-    region_map_ready = 0u;
-    bool measured = map_ready && region_for_output > 0u;
-    invalidate_inactive_metering_history(map_ready, temporal);
-    OutputSceneResponse scene = read_output_scene_response(temporal && measured);
+    bool measured = consume_output_observation();
+    OutputSceneResponse scene = read_output_scene_response(measured);
 
     ResolvedMetering metrics = resolve_metering_metrics(measured);
     ExposureTarget target = calculate_exposure_target(metrics);
