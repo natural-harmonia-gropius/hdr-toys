@@ -281,11 +281,9 @@
 //!STORAGE
 
 //!BUFFER PREVIEW_DATA
-//!VAR uint preview_input_mask
-//!VAR uint preview_meter_mask
-//!VAR uint preview_result_mask
-//!VAR uvec4 preview_fields[8]
-//!VAR vec4 preview_samples[8]
+//!VAR uint preview_active_mask
+//!VAR uint preview_sources[8]
+//!VAR float preview_values[8]
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
@@ -2832,73 +2830,49 @@ bool has_authored_curve_input(ResolvedMetering metrics, ExposureResult exposure)
            is_dynamic_source(metrics.maximum.source) || is_dynamic_source(metrics.max_rgb.source);
 }
 
-const uint CH_SPACE = 32u;
-const uint CH_A = 65u;
-const uint CH_E = 69u;
-const uint CH_G = 71u;
-const uint CH_H = 72u;
-const uint CH_I = 73u;
-const uint CH_M = 77u;
-const uint CH_N = 78u;
-const uint CH_S = 83u;
-const uint CH_T = 84u;
-const uint CH_V = 86u;
-const uint CH_X = 88u;
+// Publish only the selected input, participating branches and output.
+// A cleared bit makes the corresponding slot unreadable for this frame.
+// Labels, grouping, colors and units belong to the preview preparation pass.
+const uint METRIC_MAX = 0u;
+const uint METRIC_MIN = 1u;
+const uint METRIC_AVG = 2u;
+const uint METRIC_HST = 3u;
+const uint METRIC_MAT = 4u;
+const uint METRIC_MIX = 5u;
+const uint METRIC_EV  = 6u;
+const uint METRIC_EMX = 7u;
 
-// Linear BT.2020 for #80BFFF and #D6A0FF after the default BT.709
-// gamut mapping and BT.1886 encoding. Defaults share the static tint.
-vec3 metric_label_color(uint source) {
-    if (source == SOURCE_DEFAULT || source == SOURCE_MASTERING || source == SOURCE_MAX_CLL) {
-        return vec3(0.352118, 0.507048, 0.945170);
-    }
-    if (is_dynamic_source(source)) {
-        return vec3(0.582406, 0.382997, 0.937753);
-    }
-    return vec3(1.0);
-}
-
-// Shared with the preview formatting pass. Field XYZ holds the ASCII label,
-// W selects the format. Sample RGB holds the label tint and W the raw value.
-const uint FORMAT_NITS = 0u;
-const uint FORMAT_PERCENT = 1u;
-const uint FORMAT_EV = 2u;
-
-void preview_metric(
-    inout uint group, uint slot, uvec3 label, Metric metric, uint format, bool visible
-) {
-    if (!visible || metric.source == SOURCE_NONE) return;
-    group |= 1u << slot;
-    preview_fields[slot] = uvec4(label, format);
-    preview_samples[slot] = vec4(metric_label_color(metric.source), metric.value);
+void publish_metric(inout uint mask, uint slot, Metric metric) {
+    if (metric.source == SOURCE_NONE) return;
+    mask |= 1u << slot;
+    preview_sources[slot] = metric.source;
+    preview_values[slot] = metric.value;
 }
 
 void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
-    uint inputs = 0u;
-    preview_metric(inputs, 0u, uvec3(CH_M, CH_A, CH_X), m.maximum, FORMAT_NITS, true);
-    preview_metric(inputs, 1u, uvec3(CH_M, CH_I, CH_N), m.minimum, FORMAT_NITS, true);
-    preview_metric(inputs, 2u, uvec3(CH_A, CH_V, CH_G), m.average, FORMAT_NITS, true);
+    uint mask = 0u;
+    publish_metric(mask, METRIC_MAX, m.maximum);
+    publish_metric(mask, METRIC_MIN, m.minimum);
+    publish_metric(mask, METRIC_AVG, m.average);
+    if (e.use_histogram) {
+        publish_metric(mask, METRIC_HST, Metric(m.histogram_average, SOURCE_MEASURED));
+    }
+    if (e.use_matrix) {
+        publish_metric(mask, METRIC_MAT, Metric(m.matrix_average, SOURCE_MEASURED));
+    }
+    if (e.use_histogram && e.use_matrix) {
+        publish_metric(mask, METRIC_MIX, Metric(m.matrix_weight, SOURCE_DERIVED));
+    }
 
-    uint meter = 0u;
-    preview_metric(meter, 3u, uvec3(CH_H, CH_S, CH_T),
-                   Metric(m.histogram_average, SOURCE_MEASURED), FORMAT_NITS, e.use_histogram);
-    preview_metric(meter, 4u, uvec3(CH_M, CH_A, CH_T),
-                   Metric(m.matrix_average, SOURCE_MEASURED), FORMAT_NITS, e.use_matrix);
-    preview_metric(meter, 5u, uvec3(CH_M, CH_I, CH_X),
-                   Metric(m.matrix_weight, SOURCE_DERIVED), FORMAT_PERCENT,
-                   e.use_histogram && e.use_matrix);
-
-    // Keep rows stable when EV crosses zero or the two peaks coincide.
-    uint results = 0u;
-    bool show_ev = e.mode != EXPOSURE_OFF || e.offset != 0.0;
-    bool show_peak = show_ev || m.max_rgb.source != SOURCE_DERIVED;
-    preview_metric(results, 6u, uvec3(CH_E, CH_V, CH_SPACE),
-                   Metric(e.final_ev, SOURCE_DERIVED), FORMAT_EV, show_ev);
-    preview_metric(results, 7u, uvec3(CH_E, CH_M, CH_X),
-                   Metric(e.endpoints.peak_rgb, SOURCE_DERIVED), FORMAT_NITS, show_peak);
-
-    preview_input_mask = inputs;
-    preview_meter_mask = meter;
-    preview_result_mask = results;
+    // Participation stays stable across zero EV and coincident peaks.
+    bool exposure_active = e.mode != EXPOSURE_OFF || e.offset != 0.0;
+    if (exposure_active) {
+        publish_metric(mask, METRIC_EV, Metric(e.final_ev, SOURCE_DERIVED));
+    }
+    if (exposure_active || m.max_rgb.source != SOURCE_DERIVED) {
+        publish_metric(mask, METRIC_EMX, Metric(e.endpoints.peak_rgb, SOURCE_DERIVED));
+    }
+    preview_active_mask = mask;
 }
 
 // Give the reverse LUT extra Jhk range above neutral white. The margin is
@@ -3864,6 +3838,8 @@ uint vectorscope_bin(vec2 ab) {
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
 
+// The histogram shares the measured crop and includes the displayed gain.
+// The vectorscope samples unexposed source RGB over the complete frame.
 vec4 exposed_metering_pq(vec4 codes) {
     if (exposure_scale == 1.0) {
         return codes;
@@ -4085,10 +4061,64 @@ uint metric_label_glyph(uint ch) {
     return ch == 32u ? FONT_SPACE : FONT_LETTERS[ch - 65u];
 }
 
-// Match the format selectors in the metadata pass.
+// Source codes match the metering resolver. Color is a display decision.
+const uint SOURCE_NONE = 0u;
+const uint SOURCE_DEFAULT = 1u;
+const uint SOURCE_MASTERING = 2u;
+const uint SOURCE_MAX_CLL = 3u;
+const uint SOURCE_PQ_Y = 4u;
+const uint SOURCE_SCENE_RGB = 5u;
+const uint SOURCE_SCENE_AVG = 6u;
+const uint SOURCE_MEASURED = 7u;
+const uint SOURCE_DERIVED = 8u;
+
+bool is_dynamic_source(uint source) {
+    return source == SOURCE_PQ_Y || source == SOURCE_SCENE_RGB || source == SOURCE_SCENE_AVG;
+}
+
+const uint CH_SPACE = 32u;
+const uint CH_A = 65u;
+const uint CH_E = 69u;
+const uint CH_G = 71u;
+const uint CH_H = 72u;
+const uint CH_I = 73u;
+const uint CH_M = 77u;
+const uint CH_N = 78u;
+const uint CH_S = 83u;
+const uint CH_T = 84u;
+const uint CH_V = 86u;
+const uint CH_X = 88u;
+
+// Linear BT.2020 for #80BFFF and #D6A0FF after the default BT.709
+// gamut mapping and BT.1886 encoding. Defaults share the static tint.
+vec3 metric_label_color(uint source) {
+    if (source == SOURCE_DEFAULT || source == SOURCE_MASTERING || source == SOURCE_MAX_CLL) {
+        return vec3(0.352118, 0.507048, 0.945170);
+    }
+    if (is_dynamic_source(source)) {
+        return vec3(0.582406, 0.382997, 0.937753);
+    }
+    return vec3(1.0);
+}
+
 const uint FORMAT_NITS = 0u;
 const uint FORMAT_PERCENT = 1u;
 const uint FORMAT_EV = 2u;
+
+// Indexed by METRIC_* in the publisher. Group boundaries are slot indices,
+// so omitted rows never leave holes or extra gaps in the compacted panel.
+const uint METER_BEGIN = 3u;
+const uint RESULT_BEGIN = 6u;
+const uvec4 METRIC_FIELDS[8] = uvec4[](
+    uvec4(CH_M, CH_A, CH_X, FORMAT_NITS),
+    uvec4(CH_M, CH_I, CH_N, FORMAT_NITS),
+    uvec4(CH_A, CH_V, CH_G, FORMAT_NITS),
+    uvec4(CH_H, CH_S, CH_T, FORMAT_NITS),
+    uvec4(CH_M, CH_A, CH_T, FORMAT_NITS),
+    uvec4(CH_M, CH_I, CH_X, FORMAT_PERCENT),
+    uvec4(CH_E, CH_V, CH_SPACE, FORMAT_EV),
+    uvec4(CH_E, CH_M, CH_X, FORMAT_NITS)
+);
 
 // Reserve the full "MAX 10000.00" row even when the current values are short.
 const uint PREVIEW_METRICS_CHARACTERS =
@@ -4110,16 +4140,15 @@ MetricNumber format_metric_number(float raw, uint format) {
 
 void write_metric_row(uint row, uint slot) {
     uint start = row * PREVIEW_METRICS_CHARACTERS;
-    uvec4 field = preview_fields[slot];
-    vec4 data = preview_samples[slot];
+    uvec4 field = METRIC_FIELDS[slot];
     preview_metrics_glyphs[start] = metric_label_glyph(field.x);
     preview_metrics_glyphs[start + 1u] = metric_label_glyph(field.y);
     preview_metrics_glyphs[start + 2u] = metric_label_glyph(field.z);
-    preview_metrics_colors[row] = vec4(data.rgb, 1.0);
+    preview_metrics_colors[row] = vec4(metric_label_color(preview_sources[slot]), 1.0);
 
     // Both nits and EV end in two decimals. A blend fraction in hundredths
     // is already the integer percentage, aligned to the same right edge.
-    MetricNumber number = format_metric_number(data.w, field.w);
+    MetricNumber number = format_metric_number(preview_values[slot], field.w);
     uint cursor = start + PREVIEW_METRICS_CHARACTERS;
     uint digits = number.hundredths;
     if (number.percent) {
@@ -4139,8 +4168,8 @@ void write_metric_row(uint row, uint slot) {
 }
 
 void prepare_preview_metrics(uint index) {
-    if (index >= uint(preview_fields.length())) return;
-    uint mask = preview_input_mask | preview_meter_mask | preview_result_mask;
+    if (index >= uint(METRIC_FIELDS.length())) return;
+    uint mask = preview_active_mask;
     uint bit = 1u << index;
     if ((mask & bit) == 0u) return;
 
@@ -4148,10 +4177,10 @@ void prepare_preview_metrics(uint index) {
     write_metric_row(row, index);
     if (row == 0u) {
         uint count = uint(bitCount(mask));
-        uint inputs = uint(bitCount(preview_input_mask));
-        uint meters = uint(bitCount(preview_meter_mask));
+        uint inputs = uint(bitCount(mask & ((1u << METER_BEGIN) - 1u)));
+        uint before_results = uint(bitCount(mask & ((1u << RESULT_BEGIN) - 1u)));
         // A break at count is outside the panel. Empty groups add no space.
-        preview_metrics_breaks = uvec2(inputs, meters > 0u ? inputs + meters : count);
+        preview_metrics_breaks = uvec2(inputs, before_results > inputs ? before_results : count);
         preview_metrics_count = count;
     }
 }
@@ -4848,6 +4877,8 @@ float stroke_coverage(float signed_distance, float width) {
 }
 
 // The panel overlays, in the order render_metering_preview composites them.
+// Mark raw observations on the analysis map, even in diagnostic-only mode.
+// The numeric panel independently reports the values chosen for the output.
 vec4 draw_highlights(float value, float pq_span) {
     const float tolerance = 5.0 * JND;
     float high = to_float(metered_max_i) - tolerance;
