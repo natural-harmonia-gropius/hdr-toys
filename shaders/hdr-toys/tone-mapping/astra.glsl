@@ -256,9 +256,10 @@
 //!VAR float exposure_temporal_variance
 //!VAR uint exposure_temporal_pts
 //!VAR uint exposure_temporal_valid
-//!VAR uint exposure_protection_valid
-//!VAR uint exposure_protection_run
+//!VAR float exposure_protection_phase
 //!VAR float exposure_previous_target
+//!VAR uint curve_temporal_pts
+//!VAR uint curve_temporal_valid
 //!VAR vec4 previous_exposure_controls
 //!VAR uvec4 previous_metering_controls
 //!VAR vec2 previous_temporal_controls
@@ -267,9 +268,9 @@
 //!VAR vec4 previous_shape_controls
 //!VAR vec4 previous_output_controls
 //!VAR float curve_temporal_alpha
+//!VAR float curve_history_alpha
+//!VAR float curve_deferred_time
 //!VAR uint curve_temporal_action
-//!VAR uint curve_temporal_pts
-//!VAR uint curve_temporal_valid
 //!VAR vec2 curve_temporal_endpoints
 //!STORAGE
 
@@ -2156,11 +2157,10 @@ void hook() {
 // This unconditional pass only writes buffers. Its existing 1x1 target keeps
 // DETAIL bindable. Only the enabled guide replaces it with sampled data.
 
-// Metadata owns curve_temporal_pts/valid and publishes the policy for the LUT
-// pass. Reset replaces history, bypass displays the target while preserving
-// history, and the regular path blends history with the target using alpha.
-// Hold reuses the displayed history on a regular redraw at the same PTS.
-// The LUT pass owns both the history and the current-frame display samples.
+// Metadata owns the curve clock and sends one policy to all LUT samples.
+// Full protection displays the target without touching history. Partial
+// protection moves the display toward the target while reducing its influence
+// on history. A redraw keeps both the displayed and stored samples intact.
 
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
@@ -2184,23 +2184,26 @@ const float EXPOSURE_WOLF_OUTLIER_EV = 0.5;
 const float EXPOSURE_WOLF_VARIANCE_MIN = 1e-6;
 const float EXPOSURE_WOLF_VARIANCE_MAX = 1e6;
 
-// Protect a large EV mismatch when new-scene prediction is at least 4x likelier.
+// Full protection requires a 4:1 change likelihood, a new target step,
+// and a mismatch with the filter. Fade in over the last quarter of each
+// threshold so a small metering change cannot toggle the whole correction.
 const float EXPOSURE_PROTECTION_LOG_BAYES = 1.3862943611198906;
 const float EXPOSURE_PROTECTION_TRIGGER_EV = 0.5;
-// A target step distinguishes a new shot from a filter still catching up.
 const float EXPOSURE_PROTECTION_TARGET_STEP_EV = 0.2;
-// Hold a first-frame bridge while the filter is still at least this far,
-// for at most this many consecutive frames.
+const float EXPOSURE_PROTECTION_ONSET = 0.75;
+
+// Phase 0..1 controls the fade. The extra half unit holds full protection
+// for up to 62.5 ms before the 125 ms release, regardless of frame rate.
+const float EXPOSURE_PROTECTION_RELEASE_SECONDS = 0.125;
+const float EXPOSURE_PROTECTION_MAX_PHASE = 1.5;
 const float EXPOSURE_PROTECTION_HOLD_EV = 0.1;
-const uint EXPOSURE_PROTECTION_HOLD_FRAMES = 3u;
 
 // Scene probability selects the faster exposure and curve response scales.
 const float OUTPUT_TEMPORAL_SCENE_TIME_SCALE = 0.125;
 const float CURVE_TEMPORAL_RESPONSE_TIME_SCALE = 0.0625;
 
-// All curve samples use one PTS-derived coefficient. Compute it once in this
-// single-invocation pass instead of repeating the timestamp state and exp()
-// evaluation in every curve-LUT invocation.
+// Compute the PTS-derived coefficients once per frame. Every LUT sample
+// uses the same pair for display and history.
 const float CURVE_TEMPORAL_TIME_SCALE = 0.35;
 const float CURVE_TEMPORAL_PTS_EPSILON = 1e-6;
 
@@ -2634,18 +2637,13 @@ struct OutputSceneResponse {
     float change_log_bayes;
 };
 
-struct ExposureProtection {
-    bool valid;
-    uint run;
-};
-
 struct ExposureHistory {
     bool valid;
     float pts;
     float ev;
     float variance;
     float target;
-    ExposureProtection protection;
+    float protection_phase;
 };
 
 struct ExposurePolicy {
@@ -2660,7 +2658,7 @@ struct ExposureFilterStep {
 
 struct ExposureDecision {
     float display_ev;
-    bool protected_frame;
+    float protection_weight;
 };
 
 void dsm_clear_response(FrameContext frame) {
@@ -2725,7 +2723,7 @@ ExposureHistory read_exposure_history() {
     return ExposureHistory(
         exposure_temporal_valid > 0u, uintBitsToFloat(exposure_temporal_pts),
         exposure_temporal_ev, exposure_temporal_variance, exposure_previous_target,
-        ExposureProtection(exposure_protection_valid > 0u, exposure_protection_run)
+        exposure_protection_phase
     );
 }
 
@@ -2813,34 +2811,45 @@ ExposureFilterStep stabilize_auto_exposure(
     return ExposureFilterStep(mix(previous.ev, target, step.gain), step.variance);
 }
 
-ExposureProtection protect_auto_exposure(
-    ExposureHistory previous, uint action, float target, OutputSceneResponse scene
-) {
-    if (action == HISTORY_DIRECT) return ExposureProtection(false, 0u);
-    if (!scene.current || action == HISTORY_RESET) return ExposureProtection(true, 0u);
-    // A redraw reuses the decision made before the original filter update.
-    if (action == HISTORY_HOLD) return previous.protection;
-    if (scene.hard_cut) return ExposureProtection(true, 0u);
-
-    // Measure the mismatch before WoLF closes part of the gap. Filter lag
-    // alone cannot trigger protection without a new step in the target.
-    float residual = abs(previous.ev - target);
-    bool trigger = abs(target - previous.target) >= EXPOSURE_PROTECTION_TARGET_STEP_EV &&
-                   scene.change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
-                   residual >= EXPOSURE_PROTECTION_TRIGGER_EV;
-    uint run = previous.protection.run;
-    bool extend = run > 0u && run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
-                  residual >= EXPOSURE_PROTECTION_HOLD_EV;
-    uint next_run = trigger || extend
-        ? min(run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u : 0u;
-    return ExposureProtection(true, next_run);
+float exposure_protection_trigger(float target_step, float error_ev, float log_bayes) {
+    // A target moving back toward the filter should not amplify existing
+    // lag. Crossing the filtered EV can still trigger in the new direction.
+    float outward_step = target_step * sign(error_ev);
+    float evidence = min(
+        outward_step / EXPOSURE_PROTECTION_TARGET_STEP_EV,
+        min(abs(error_ev) / EXPOSURE_PROTECTION_TRIGGER_EV,
+            log_bayes / EXPOSURE_PROTECTION_LOG_BAYES)
+    );
+    float phase = (evidence - EXPOSURE_PROTECTION_ONSET) / (1.0 - EXPOSURE_PROTECTION_ONSET);
+    return clamp(phase, 0.0, EXPOSURE_PROTECTION_MAX_PHASE);
 }
 
-// Commit the target with its filter clock, independently of the flash latch.
-// A protected frame displays the target without replacing the filtered EV.
+float protect_auto_exposure(
+    ExposureHistory previous, ExposurePolicy policy, float target, OutputSceneResponse scene
+) {
+    if (!scene.current) return 0.0;
+    if (policy.action == HISTORY_HOLD) return previous.protection_phase;
+    // Confirmed cuts, discontinuities and direct controls have no filter lag.
+    if (policy.action != HISTORY_UPDATE) return 0.0;
+
+    float error_ev = target - previous.ev;
+    float trigger = exposure_protection_trigger(
+        target - previous.target, error_ev, scene.change_log_bayes
+    );
+    // Release by elapsed time, ending early as the target returns to the
+    // filtered level. A new event can renew protection during the fade.
+    float remaining = previous.protection_phase -
+                      policy.elapsed / EXPOSURE_PROTECTION_RELEASE_SECONDS;
+    // Keep the original 0.1 EV hold point, fading out below it.
+    float mismatch = 2.0 * abs(error_ev) / EXPOSURE_PROTECTION_HOLD_EV - 1.0;
+    return max(trigger, min(remaining, mismatch));
+}
+
+// Store the unprojected filter and the protection phase separately. Redraws
+// reconstruct the display EV without advancing either state.
 void commit_exposure_history(
     FrameContext frame, uint action, float target,
-    ExposureFilterStep filtered, ExposureProtection protection
+    ExposureFilterStep filtered, float protection_phase
 ) {
     if (action == HISTORY_DIRECT) {
         exposure_temporal_valid = 0u;
@@ -2851,8 +2860,7 @@ void commit_exposure_history(
         exposure_previous_target = target;
         exposure_temporal_valid = 1u;
     }
-    exposure_protection_valid = uint(protection.valid);
-    exposure_protection_run = protection.run;
+    exposure_protection_phase = protection_phase;
 }
 
 struct ExposedPQRange {
@@ -2957,29 +2965,42 @@ void retire_observation(FrameContext frame, HistoryInvalidation reset) {
 
 struct CurvePolicy {
     uint action;
-    float alpha;
+    float display_alpha;
+    float history_alpha;
+    float deferred_time;
 };
 
 CurvePolicy curve_policy(
-    TemporalStep step, bool same_input, bool direct, bool protected_frame, OutputSceneResponse scene
+    TemporalStep step, bool same_input, bool direct, float protection, OutputSceneResponse scene
 ) {
-    uint action = output_history_action(step, same_input, direct, protected_frame, scene.hard_cut);
-    if (action == HISTORY_DIRECT || action == HISTORY_RESET) return CurvePolicy(action, 1.0);
-    if (action != HISTORY_UPDATE) return CurvePolicy(action, 0.0);
+    uint action = output_history_action(step, same_input, direct, protection >= 1.0, scene.hard_cut);
+    if (action != HISTORY_UPDATE) {
+        float display_alpha = action == HISTORY_HOLD ? 0.0 : 1.0;
+        float history_alpha = action == HISTORY_RESET ? 1.0 : 0.0;
+        return CurvePolicy(action, display_alpha, history_alpha, 0.0);
+    }
 
-    // One coefficient preserves monotonicity across the entire LUT.
+    // Share coefficients across the whole curve to preserve monotonicity.
     float time_scale = output_temporal_time_scale(
         CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE, scene.response_weight
     );
-    return CurvePolicy(action, ramp_alpha(step.elapsed, time_scale));
+    float alpha = ramp_alpha(step.elapsed, time_scale);
+    if (protection <= 0.0) return CurvePolicy(action, alpha, alpha, 0.0);
+
+    // Defer the protected fraction of the elapsed time just as a full
+    // bypass leaves the clock untouched. The observation PTS stays exact.
+    float deferred = protection * step.elapsed;
+    float history_alpha = ramp_alpha(step.elapsed - deferred, time_scale);
+    return CurvePolicy(action, mix(alpha, 1.0, protection), history_alpha, deferred);
 }
 
-void commit_curve_history(FrameContext frame, vec2 endpoints, uint action, bool reset) {
-    if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+void commit_curve_history(FrameContext frame, vec2 endpoints, CurvePolicy policy, bool reset) {
+    if (policy.action == HISTORY_RESET || policy.action == HISTORY_UPDATE) {
         curve_temporal_pts = floatBitsToUint(frame.pts);
         curve_temporal_endpoints = endpoints;
+        curve_deferred_time = policy.deferred_time;
         curve_temporal_valid = 1u;
-    } else if (action == HISTORY_DIRECT || reset) {
+    } else if (policy.action == HISTORY_DIRECT || reset) {
         // Direct output leaves no baseline. A flash preserves the previous
         // clock only if a control edit has not already invalidated it.
         curve_temporal_valid = 0u;
@@ -2988,16 +3009,19 @@ void commit_curve_history(FrameContext frame, vec2 endpoints, uint action, bool 
 
 CurvePolicy update_curve_history(
     FrameContext frame, ExposedPQRange range, bool direct, bool reset,
-    bool protected_frame, OutputSceneResponse scene
+    float protection, OutputSceneResponse scene
 ) {
     TemporalStep step = evaluate_temporal_step(
         frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
         temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
     );
+    if (step.event == TIME_ADVANCE) {
+        step.elapsed = min(step.elapsed + curve_deferred_time, temporal_stable_duration);
+    }
     vec2 endpoints = vec2(range.black, range.peak_rgb);
     bool same_input = all(equal(endpoints, curve_temporal_endpoints));
-    CurvePolicy policy = curve_policy(step, same_input, direct, protected_frame, scene);
-    commit_curve_history(frame, endpoints, policy.action, reset);
+    CurvePolicy policy = curve_policy(step, same_input, direct, protection, scene);
+    commit_curve_history(frame, endpoints, policy, reset);
     return policy;
 }
 
@@ -3044,7 +3068,7 @@ struct ExposureResult {
     float final_ev;
     float scale;
     ExposedPQRange endpoints;
-    bool protected_frame;
+    float protection_weight;
     bool use_histogram;
     bool use_matrix;
 };
@@ -3066,13 +3090,13 @@ ExposureDecision update_exposure_history(
     ExposureFilterStep filtered = stabilize_auto_exposure(
         previous, policy, ev, scene.response_weight
     );
-    ExposureProtection protection = finite_float(target.ev)
-        ? protect_auto_exposure(previous, policy.action, ev, scene)
-        : ExposureProtection(false, 0u);
-    commit_exposure_history(frame, policy.action, ev, filtered, protection);
+    float phase = finite_float(target.ev)
+        ? protect_auto_exposure(previous, policy, ev, scene) : 0.0;
+    commit_exposure_history(frame, policy.action, ev, filtered, phase);
 
-    bool protected_frame = protection.valid && protection.run > 0u;
-    return ExposureDecision(protected_frame ? ev : filtered.ev, protected_frame);
+    float weight = smoothstep(0.0, 1.0, phase);
+    float display_ev = weight >= 1.0 ? ev : mix(filtered.ev, ev, weight);
+    return ExposureDecision(display_ev, weight);
 }
 
 ExposureResult finalize_exposure(
@@ -3090,7 +3114,7 @@ ExposureResult finalize_exposure(
     );
     bool measured_auto = target.mode == EXPOSURE_AUTO_MEASURED;
     return ExposureResult(
-        target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protected_frame,
+        target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protection_weight,
         measured_auto,
         measured_auto && metrics.average.matrix_weight > 0.0
     );
@@ -3163,7 +3187,8 @@ void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
     ToneRange source = curve_input_range(exposure.endpoints, display);
     exposure_scale = exposure.scale;
     curve_temporal_action = curve.action;
-    curve_temporal_alpha = curve.alpha;
+    curve_temporal_alpha = curve.display_alpha;
+    curve_history_alpha = curve.history_alpha;
     output_min_tone = display.black;
     output_max_tone = display.white;
     reverse_max_tone = reverse_tone_ceiling(display.white);
@@ -3186,7 +3211,7 @@ void update_metering_metadata() {
     ExposureResult exposure = finalize_exposure(metrics, target, decision);
     CurvePolicy curve = update_curve_history(
         frame, exposure.endpoints, has_authored_curve_input(metrics.range, exposure),
-        reset.curve, exposure.protected_frame, scene
+        reset.curve, exposure.protection_weight, scene
     );
 
     commit_controls(controls);
@@ -3723,41 +3748,44 @@ const uint HISTORY_BYPASS = 3u;
 const uint HISTORY_DIRECT = 4u;
 
 struct CurveSample {
-    float value;
-    bool store_history;
+    float display_value;
+    float history_value;
 };
 
-CurveSample stabilize_curve_value(uint action, float alpha, float previous, float target) {
+CurveSample stabilize_curve_value(uint action, vec2 alpha, float previous, float target) {
     float initial = finite_float(target) ? target : 0.0;
-    if (action == HISTORY_BYPASS || action == HISTORY_DIRECT) {
-        return CurveSample(initial, false);
+    if (action != HISTORY_UPDATE || !finite_float(previous)) {
+        return CurveSample(initial, initial);
     }
-    if (action == HISTORY_RESET || !finite_float(previous)) {
-        return CurveSample(initial, true);
-    }
-    if (action == HISTORY_HOLD || !finite_float(target)) {
-        return CurveSample(previous, false);
-    }
-    float value = mix(previous, target, alpha);
-    return CurveSample(finite_float(value) ? value : target, true);
+    if (!finite_float(target)) return CurveSample(previous, previous);
+    vec2 values = mix(vec2(previous), vec2(target), alpha);
+    return CurveSample(
+        finite_float(values.x) ? values.x : target,
+        finite_float(values.y) ? values.y : target
+    );
 }
 
-void publish_curve_sample(int index, CurveSample result) {
-    if (result.store_history) curve_temporal_values[index] = result.value;
-    curve_display_values[index] = result.value;
+void publish_curve_sample(int index, uint action, CurveSample result) {
+    if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+        curve_temporal_values[index] = result.history_value;
+    }
+    curve_display_values[index] = result.display_value;
 }
 
 void generate_curve_lut(int index) {
+    uint action = curve_temporal_action;
+    // During partial protection the last display differs from history.
+    if (action == HISTORY_HOLD) return;
+
     float coordinate = float(index) / float(CURVE_SIZE - 1);
     ToneCurve curve = build_tone_curve(
         vec2(input_min_tone, output_min_tone), vec2(input_max_tone, output_max_tone)
     );
     float target = evaluate_tone_curve(curve, coordinate);
-    uint action = curve_temporal_action;
-    bool reuse = action == HISTORY_HOLD || action == HISTORY_UPDATE;
-    float previous = reuse ? curve_temporal_values[index] : 0.0;
-    CurveSample result = stabilize_curve_value(action, curve_temporal_alpha, previous, target);
-    publish_curve_sample(index, result);
+    float previous = action == HISTORY_UPDATE ? curve_temporal_values[index] : 0.0;
+    vec2 alpha = vec2(curve_temporal_alpha, curve_history_alpha);
+    CurveSample result = stabilize_curve_value(action, alpha, previous, target);
+    publish_curve_sample(index, action, result);
 }
 
 void generate_lut_atlas_texel(ivec2 atlas_position) {
