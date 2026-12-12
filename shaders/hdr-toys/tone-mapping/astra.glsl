@@ -2592,10 +2592,28 @@ struct OutputSceneResponse {
     float change_log_bayes;
 };
 
-struct ExposureFilterStep {
-    float filtered_ev;
-    float previous_ev;
+struct ExposureProtection {
+    bool valid;
+    uint run;
+};
+
+struct ExposureHistory {
+    bool valid;
+    float pts;
+    float ev;
+    float variance;
+    float target;
+    ExposureProtection protection;
+};
+
+struct ExposurePolicy {
     uint action;
+    float elapsed;
+};
+
+struct ExposureFilterStep {
+    float ev;
+    float variance;
 };
 
 struct ExposureDecision {
@@ -2609,11 +2627,6 @@ void dsm_clear_response(FrameContext frame) {
     scene_hard_cut = 0u;
     scene_observation_valid = 0u;
     scene_observation_pts = floatBitsToUint(frame.pts);
-}
-
-void invalidate_exposure_protection() {
-    exposure_protection_valid = 0u;
-    exposure_protection_run = 0u;
 }
 
 // Only this unconditional pass can invalidate an owner skipped by its gate.
@@ -2673,59 +2686,25 @@ uint output_history_action(
     return HISTORY_UPDATE;
 }
 
-ExposureDecision protect_auto_exposure(
-    ExposureFilterStep step, float target, OutputSceneResponse scene
+ExposureHistory read_exposure_history() {
+    return ExposureHistory(
+        exposure_temporal_valid > 0u, uintBitsToFloat(exposure_temporal_pts),
+        exposure_temporal_ev, exposure_temporal_variance, exposure_previous_target,
+        ExposureProtection(exposure_protection_valid > 0u, exposure_protection_run)
+    );
+}
+
+ExposurePolicy exposure_policy(
+    FrameContext frame, ExposureHistory previous, float target,
+    bool direct, bool reset, bool hard_cut
 ) {
-    if (step.action == HISTORY_DIRECT || !finite_float(target)) {
-        invalidate_exposure_protection();
-        return ExposureDecision(step.filtered_ev, false);
-    }
-    if (!scene.current || step.action == HISTORY_RESET) {
-        invalidate_exposure_protection();
-    }
-    if (step.action == HISTORY_RESET) {
-        exposure_previous_target = step.filtered_ev;
-    }
-    // A redraw must consume the same decision. The pre-step state is
-    // gone after the first dispatch updated the filter, so latch the result.
-    if (exposure_protection_valid > 0u && step.action == HISTORY_HOLD) {
-        bool protected_frame = exposure_protection_run > 0u;
-        float display_ev = protected_frame
-            ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT)
-            : step.filtered_ev;
-        return ExposureDecision(display_ev, protected_frame);
-    }
-    target = clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT);
-    // Compare the target with the exposure the filter held before this
-    // frame's WoLF update. The post-step value depends on the residual-
-    // dependent gain and on the cut direction, so it under-reports a jump
-    // whose ordinary step already closed half of the gap.
-    float previous_ev = step.previous_ev;
-    float residual = abs(previous_ev - target);
-    // Reset establishes the previous target. Filter lag alone cannot start protection.
-    bool target_step = abs(target - exposure_previous_target) >=
-                       EXPOSURE_PROTECTION_TARGET_STEP_EV;
-    bool base = !scene.hard_cut &&
-                target_step &&
-                scene.change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
-                residual >= EXPOSURE_PROTECTION_TRIGGER_EV;
-    // Extend existing protection while the filter still lags, up to the
-    // frame limit. Display the current target, including a return from a flash.
-    bool hold = !scene.hard_cut &&
-                scene.current &&
-                step.action != HISTORY_RESET &&
-                exposure_protection_run > 0u &&
-                exposure_protection_run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
-                residual >= EXPOSURE_PROTECTION_HOLD_EV;
-    bool protected_frame = base || hold;
-    // Saturate so consecutive triggers keep the redraw latch set.
-    exposure_protection_run = protected_frame
-        ? min(exposure_protection_run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u
-        : 0u;
-    exposure_protection_valid = 1u;
-    exposure_previous_target = target;
-    // Use the same EV as a confirmed cut, without writing the WoLF state.
-    return ExposureDecision(protected_frame ? target : step.filtered_ev, protected_frame);
+    bool valid = !reset && previous.valid && finite_float(previous.ev) &&
+                 finite_float(previous.variance) && previous.variance > 0.0;
+    TemporalStep step = evaluate_temporal_step(
+        frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
+    );
+    uint action = output_history_action(step, target == previous.target, direct, false, hard_cut);
+    return ExposurePolicy(action, step.elapsed);
 }
 
 float output_temporal_time_scale(float normal_scale, float response_scale, float weight) {
@@ -2741,13 +2720,10 @@ float ramp_alpha(float delta_time, float time_scale) {
     return 1.0 - exp(-delta_time / time_constant);
 }
 
-ExposureFilterStep reset_auto_exposure(FrameContext frame, float target) {
-    exposure_temporal_ev = target;
-    exposure_temporal_variance = 1.0;
-    exposure_temporal_pts = floatBitsToUint(frame.pts);
-    exposure_temporal_valid = 1u;
-    return ExposureFilterStep(target, target, HISTORY_RESET);
-}
+struct WolfUpdate {
+    float gain;
+    float variance;
+};
 
 // Continuous-time adaptation of the WoLF IMQ weight in [Eq. (17)](https://arxiv.org/html/2405.05646v2#S3.E17).
 // [Outlier-robust Kalman Filtering through Generalised Bayes](https://doi.org/10.48550/arXiv.2405.05646)
@@ -2756,13 +2732,13 @@ ExposureFilterStep reset_auto_exposure(FrameContext frame, float target) {
 // The closed-form evolution composes for a fixed target, weight and time
 // scale. Sampling the residual-dependent weight per observation and
 // clamping variance can change the result at different frame cadences.
-// Advance the variance history and return the corresponding EV blend gain.
-float update_exposure_wolf_gain(float delta_time, float time_scale, float residual) {
-    float tau = max(temporal_stable_duration * time_scale,
-                    TEMPORAL_MIN_TIME_CONSTANT);
+WolfUpdate exposure_wolf_update(
+    float delta_time, float time_constant, float residual, float previous_variance
+) {
+    float tau = max(time_constant, TEMPORAL_MIN_TIME_CONSTANT);
     float scaled_residual = residual / EXPOSURE_WOLF_OUTLIER_EV;
     float weight = inversesqrt(1.0 + scaled_residual * scaled_residual);
-    float variance = clamp(exposure_temporal_variance,
+    float variance = clamp(previous_variance,
                            EXPOSURE_WOLF_VARIANCE_MIN,
                            EXPOSURE_WOLF_VARIANCE_MAX);
     float u = weight * delta_time / tau;
@@ -2778,50 +2754,70 @@ float update_exposure_wolf_gain(float delta_time, float time_scale, float residu
     float gain = one_minus_decay * (one_minus_decay + b * (1.0 + decay)) /
                  denominator;
     float hyperbolic_tangent = one_minus_decay_squared / one_plus_decay_squared;
-    exposure_temporal_variance = clamp(
+    float next_variance = clamp(
         (variance + hyperbolic_tangent / weight) /
             (1.0 + b * hyperbolic_tangent),
         EXPOSURE_WOLF_VARIANCE_MIN, EXPOSURE_WOLF_VARIANCE_MAX
     );
-    return clamp(gain, 0.0, 1.0);
+    return WolfUpdate(clamp(gain, 0.0, 1.0), next_variance);
 }
 
 ExposureFilterStep stabilize_auto_exposure(
-    FrameContext frame, float target, bool direct, bool reset, OutputSceneResponse scene
+    ExposureHistory previous, ExposurePolicy policy, float target, float response_weight
 ) {
-    // Clamp EV to the declared range; use neutral EV for a non-finite target.
-    target = finite_float(target) ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
-    bool valid = !reset && exposure_temporal_valid > 0u && finite_float(exposure_temporal_ev) &&
-                 finite_float(exposure_temporal_variance) && exposure_temporal_variance > 0.0;
-    TemporalStep step = evaluate_temporal_step(
-        frame, valid, uintBitsToFloat(exposure_temporal_pts),
-        temporal_stable_duration, EXPOSURE_PTS_EPSILON
+    if (policy.action == HISTORY_HOLD) {
+        return ExposureFilterStep(previous.ev, previous.variance);
+    }
+    if (policy.action != HISTORY_UPDATE) return ExposureFilterStep(target, 1.0);
+
+    float scale = target > previous.ev ? EXPOSURE_RISE_TIME_SCALE : EXPOSURE_FALL_TIME_SCALE;
+    scale = output_temporal_time_scale(scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, response_weight);
+    WolfUpdate step = exposure_wolf_update(
+        policy.elapsed, temporal_stable_duration * scale, target - previous.ev, previous.variance
     );
-    uint action = output_history_action(
-        step, target == exposure_previous_target, direct, false, scene.hard_cut
-    );
+    return ExposureFilterStep(mix(previous.ev, target, step.gain), step.variance);
+}
+
+ExposureProtection protect_auto_exposure(
+    ExposureHistory previous, uint action, float target, OutputSceneResponse scene
+) {
+    if (action == HISTORY_DIRECT) return ExposureProtection(false, 0u);
+    if (!scene.current || action == HISTORY_RESET) return ExposureProtection(true, 0u);
+    // A redraw reuses the decision made before the original filter update.
+    if (action == HISTORY_HOLD) return previous.protection;
+    if (scene.hard_cut) return ExposureProtection(true, 0u);
+
+    // Measure the mismatch before WoLF closes part of the gap. Filter lag
+    // alone cannot trigger protection without a new step in the target.
+    float residual = abs(previous.ev - target);
+    bool trigger = abs(target - previous.target) >= EXPOSURE_PROTECTION_TARGET_STEP_EV &&
+                   scene.change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
+                   residual >= EXPOSURE_PROTECTION_TRIGGER_EV;
+    uint run = previous.protection.run;
+    bool extend = run > 0u && run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
+                  residual >= EXPOSURE_PROTECTION_HOLD_EV;
+    uint next_run = trigger || extend
+        ? min(run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u : 0u;
+    return ExposureProtection(true, next_run);
+}
+
+// Commit the target with its filter clock, independently of the flash latch.
+// A protected frame displays the target without replacing the filtered EV.
+void commit_exposure_history(
+    FrameContext frame, uint action, float target,
+    ExposureFilterStep filtered, ExposureProtection protection
+) {
     if (action == HISTORY_DIRECT) {
         exposure_temporal_valid = 0u;
-        return ExposureFilterStep(target, target, action);
+    } else if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+        exposure_temporal_ev = filtered.ev;
+        exposure_temporal_variance = filtered.variance;
+        exposure_temporal_pts = floatBitsToUint(frame.pts);
+        exposure_previous_target = target;
+        exposure_temporal_valid = 1u;
     }
-    if (action == HISTORY_HOLD) {
-        return ExposureFilterStep(exposure_temporal_ev, exposure_temporal_ev, action);
-    }
-    if (action == HISTORY_RESET) return reset_auto_exposure(frame, target);
-
-    float time_scale = target > exposure_temporal_ev
-        ? EXPOSURE_RISE_TIME_SCALE
-        : EXPOSURE_FALL_TIME_SCALE;
-    time_scale = output_temporal_time_scale(
-        time_scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, scene.response_weight
-    );
-    float previous_ev = exposure_temporal_ev;
-    float alpha = update_exposure_wolf_gain(
-        step.elapsed, time_scale, target - exposure_temporal_ev
-    );
-    exposure_temporal_ev = mix(exposure_temporal_ev, target, alpha);
-    exposure_temporal_pts = floatBitsToUint(frame.pts);
-    return ExposureFilterStep(exposure_temporal_ev, previous_ev, HISTORY_UPDATE);
+    exposure_protection_valid = uint(protection.valid);
+    exposure_protection_run = protection.run;
 }
 
 struct ExposedPQRange {
@@ -2973,9 +2969,18 @@ ExposureTarget calculate_exposure_target(ResolvedMetering metrics) {
 ExposureDecision update_exposure_history(
     FrameContext frame, ExposureTarget target, bool reset, OutputSceneResponse scene
 ) {
+    ExposureHistory previous = read_exposure_history();
     bool direct = target.mode != EXPOSURE_AUTO_MEASURED;
-    ExposureFilterStep step = stabilize_auto_exposure(frame, target.ev, direct, reset, scene);
-    return protect_auto_exposure(step, target.ev, scene);
+    float ev = finite_float(target.ev) ? clamp(target.ev, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
+    ExposurePolicy policy = exposure_policy(frame, previous, ev, direct, reset, scene.hard_cut);
+    ExposureFilterStep filtered = stabilize_auto_exposure(previous, policy, ev, scene.response_weight);
+    ExposureProtection protection = finite_float(target.ev)
+        ? protect_auto_exposure(previous, policy.action, ev, scene)
+        : ExposureProtection(false, 0u);
+    commit_exposure_history(frame, policy.action, ev, filtered, protection);
+
+    bool protected_frame = protection.valid && protection.run > 0u;
+    return ExposureDecision(protected_frame ? ev : filtered.ev, protected_frame);
 }
 
 ExposureResult finalize_exposure(
