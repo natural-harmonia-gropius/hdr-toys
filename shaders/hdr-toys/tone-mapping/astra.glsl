@@ -282,6 +282,8 @@
 //!VAR uint input_range_measured
 //!VAR uint input_peak_dynamic
 //!VAR uint input_avg_measured
+//!VAR uint input_has_rgb_peak
+//!VAR uint exposure_automatic
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
@@ -2120,6 +2122,7 @@ struct MeteringMetrics {
     bool measured_range;
     bool dynamic_peak;
     bool measured_average;
+    bool has_rgb_peak;
 };
 
 // Clamp positive measurements; preserve zero as the missing-value sentinel.
@@ -2175,6 +2178,7 @@ MeteringMetrics resolve_metering_metrics(bool use_measured) {
     metrics.measured_range = use_measured;
     metrics.dynamic_peak = false;
     metrics.measured_average = false;
+    metrics.has_rgb_peak = use_measured;
     if (use_measured) {
         metrics.maximum = to_float(metered_max_i);
         metrics.max_rgb = uintBitsToFloat(metered_max_rgb);
@@ -2221,6 +2225,7 @@ MeteringMetrics resolve_metering_metrics(bool use_measured) {
             metrics.maximum = pq_eotf_inv(1000.0);
         }
 
+        metrics.has_rgb_peak = has_scene_peak;
         if (has_scene_peak) {
             metrics.max_rgb = metadata_nits_to_pq(
                 max(max(scene_max_rgb.r, scene_max_rgb.g), scene_max_rgb.b)
@@ -2753,13 +2758,17 @@ void publish_curve_input_range(ExposedPQRange endpoints) {
     );
 }
 
-void publish_preview_metrics(MeteringMetrics metrics, float final_ev, float exposed_peak) {
+void publish_preview_metrics(
+    MeteringMetrics metrics, bool automatic, float final_ev, float exposed_peak
+) {
     input_max_i = metrics.maximum;
     input_min_i = metrics.minimum;
     input_avg_i = metrics.average;
     input_range_measured = uint(metrics.measured_range);
     input_peak_dynamic = uint(metrics.dynamic_peak);
     input_avg_measured = uint(metrics.measured_average);
+    input_has_rgb_peak = uint(metrics.has_rgb_peak);
+    exposure_automatic = uint(automatic);
     exposure_ev = final_ev;
     exposed_max_i = exposed_peak;
 }
@@ -2815,7 +2824,7 @@ void update_metering_metadata() {
     );
     publish_curve_input_range(endpoints);
     if (preview_metering > 0u) {
-        publish_preview_metrics(metrics, final_ev, endpoints.peak_rgb);
+        publish_preview_metrics(metrics, automatic, final_ev, endpoints.peak_rgb);
     }
 }
 
@@ -4004,17 +4013,7 @@ uint number_fixed_value(float value) {
     return uint(scaled);
 }
 
-// Metrics table entry: label, value source, and minimum metering level.
-struct MetricsRow {
-    ivec3 label;
-    int value;
-    int metering;
-};
-
-const int METERING_NONE = 0;
-const int METERING_MINMAX = 1;
-const int METERING_FULL = 2;
-
+// Each metric ID indexes its label and its bit in the visible row mask.
 const int VAL_INPUT_MAX = 0;
 const int VAL_INPUT_MIN = 1;
 const int VAL_INPUT_AVG = 2;
@@ -4024,24 +4023,23 @@ const int VAL_MATRIX_MIX = 5;
 const int VAL_EXPOSURE_EV = 6;
 const int VAL_EXPOSED_MAX = 7;
 
-const MetricsRow METRICS_ROWS[] = MetricsRow[](
-    MetricsRow(ivec3(CH_M, CH_A, CH_X), VAL_INPUT_MAX, METERING_NONE),
-    MetricsRow(ivec3(CH_M, CH_I, CH_N), VAL_INPUT_MIN, METERING_NONE),
-    MetricsRow(ivec3(CH_A, CH_V, CH_G), VAL_INPUT_AVG, METERING_NONE),
-    MetricsRow(ivec3(CH_H, CH_S, CH_T), VAL_HISTOGRAM_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_A, CH_T), VAL_MATRIX_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_I, CH_X), VAL_MATRIX_MIX, METERING_FULL),
-    MetricsRow(ivec3(CH_E, CH_V, CH_SPACE), VAL_EXPOSURE_EV, METERING_NONE),
-    MetricsRow(ivec3(CH_E, CH_M, CH_X), VAL_EXPOSED_MAX, METERING_NONE)
+const ivec3 METRIC_LABELS[] = ivec3[](
+    ivec3(CH_M, CH_A, CH_X),
+    ivec3(CH_M, CH_I, CH_N),
+    ivec3(CH_A, CH_V, CH_G),
+    ivec3(CH_H, CH_S, CH_T),
+    ivec3(CH_M, CH_A, CH_T),
+    ivec3(CH_M, CH_I, CH_X),
+    ivec3(CH_E, CH_V, CH_SPACE),
+    ivec3(CH_E, CH_M, CH_X)
 );
 
-const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
+const int METRICS_ROW_SLOTS = METRIC_LABELS.length();
 
-// Linear BT.2020 for #80BFFF, #D6A0FF and #808080 after the default
+// Linear BT.2020 for #80BFFF and #D6A0FF after the default
 // BT.709 gamut mapping and BT.1886 encoding. Defaults share the static tint.
 const vec3 METRIC_STATIC = vec3(0.352118, 0.507048, 0.945170);
 const vec3 METRIC_DYNAMIC = vec3(0.582406, 0.382997, 0.937753);
-const float METRIC_MISSING = 0.217870;
 
 vec3 metric_label_color(int value) {
     if (value == VAL_INPUT_MAX && input_range_measured == 0u) {
@@ -4065,32 +4063,25 @@ float metrics_row_value(int value) {
     return 0.0;
 }
 
-bool metrics_row_visible(int slot, int metering) {
-    return metering >= METRICS_ROWS[slot].metering;
-}
+uint visible_metric_mask() {
+    uint mask = (1u << VAL_INPUT_MAX) | (1u << VAL_INPUT_MIN);
+    if (input_avg_i > 0.0) mask |= 1u << VAL_INPUT_AVG;
 
-int metrics_row_count(int metering) {
-    int count = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (metrics_row_visible(slot, metering)) {
-            count++;
-        }
+    // Preview can collect statistics even when exposure ignores them.
+    if (exposure_automatic != 0u && input_avg_measured != 0u) {
+        bool use_histogram = metered_matrix_blend < 1.0;
+        bool use_matrix = metered_matrix_blend > 0.0;
+        if (use_histogram) mask |= 1u << VAL_HISTOGRAM_AVG;
+        if (use_matrix) mask |= 1u << VAL_MATRIX_AVG;
+        if (use_histogram && use_matrix) mask |= 1u << VAL_MATRIX_MIX;
     }
-    return count;
-}
 
-int metrics_row_slot(int position, int metering) {
-    int visible = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (!metrics_row_visible(slot, metering)) {
-            continue;
-        }
-        if (visible == position) {
-            return slot;
-        }
-        visible++;
-    }
-    return 0;
+    // Keep rows stable when EV crosses zero or the two peaks coincide.
+    bool exposure_active = exposure_automatic != 0u ||
+                           exposure_value != 0.0 || exposure_value_offset != 0.0;
+    if (exposure_active) mask |= 1u << VAL_EXPOSURE_EV;
+    if (exposure_active || input_has_rgb_peak != 0u) mask |= 1u << VAL_EXPOSED_MAX;
+    return mask;
 }
 
 // MAX:10000.00 fills a row. Signed EV is limited to 64 stops in magnitude.
@@ -4118,26 +4109,16 @@ uint write_metric_number(uint cursor, float value) {
     return cursor;
 }
 
-float prepare_metric_row(uint row, int count, int metering) {
+float prepare_metric_row(uint row, int value) {
     uint start = row * PREVIEW_METRICS_CHARACTERS;
     uint cursor = start;
-    if (int(row) < count) {
-        MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.x);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
-        preview_metrics_glyphs[cursor++] = FONT_COLON;
-        // RGB colors the label. W is the grayscale intensity of the value.
-        // The selected average uses raw PQ zero for a missing measurement.
-        if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
-            preview_metrics_colors[row] = vec4(METRIC_MISSING);
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-        } else {
-            preview_metrics_colors[row] = vec4(metric_label_color(entry.value), 1.0);
-            cursor = write_metric_number(cursor, metrics_row_value(entry.value));
-        }
-    }
+    ivec3 label = METRIC_LABELS[value];
+    preview_metrics_glyphs[cursor++] = metric_label_glyph(label.x);
+    preview_metrics_glyphs[cursor++] = metric_label_glyph(label.y);
+    preview_metrics_glyphs[cursor++] = metric_label_glyph(label.z);
+    preview_metrics_glyphs[cursor++] = FONT_COLON;
+    preview_metrics_colors[row] = vec4(metric_label_color(value), 1.0);
+    cursor = write_metric_number(cursor, metrics_row_value(value));
 
     float width = float(cursor - start) * (CHAR_W + SPACING);
     while (cursor < start + PREVIEW_METRICS_CHARACTERS) {
@@ -4149,15 +4130,21 @@ float prepare_metric_row(uint row, int count, int metering) {
 shared float row_widths[METRICS_ROW_SLOTS];
 
 void prepare_preview_metrics(uint index) {
-    int metering = int(enable_metering);
-    int count = metrics_row_count(metering);
+    uint mask = 0u;
     if (index < uint(METRICS_ROW_SLOTS)) {
-        float width = prepare_metric_row(index, count, metering);
-        row_widths[index] = width;
-        preview_metrics_widths[index] = width;
+        mask = visible_metric_mask();
+        uint bit = 1u << index;
+        if ((mask & bit) != 0u) {
+            // Counting earlier visible metrics gives a gap-free row index.
+            uint row = uint(bitCount(mask & (bit - 1u)));
+            float width = prepare_metric_row(row, int(index));
+            row_widths[row] = width;
+            preview_metrics_widths[row] = width;
+        }
     }
     barrier();
     if (index == 0u) {
+        int count = bitCount(mask);
         float width = 0.0;
         for (int row = 0; row < count; row++) {
             width = max(width, row_widths[row]);
