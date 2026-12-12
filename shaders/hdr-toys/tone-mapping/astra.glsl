@@ -273,11 +273,11 @@
 
 //!BUFFER METADATA
 //!VAR float exposure_scale
-//!VAR float input_max_j
-//!VAR float input_min_j
-//!VAR float output_max_j
-//!VAR float output_min_j
-//!VAR float output_reverse_max_jhk
+//!VAR float input_max_tone
+//!VAR float input_min_tone
+//!VAR float output_max_tone
+//!VAR float output_min_tone
+//!VAR float reverse_max_tone
 //!STORAGE
 
 //!BUFFER PREVIEW_DATA
@@ -329,7 +329,7 @@ float pq_eotf_inv(float x) {
     return pow((c1 + c2 * t) / (1.0 + c3 * t), m2);
 }
 
-float RGB_to_Y(vec3 rgb) {
+float rgb_to_luminance(vec3 rgb) {
     const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
     return dot(rgb, coefficients);
 }
@@ -348,7 +348,7 @@ float metering_code(float relative) {
 }
 
 float metering_intensity(vec3 rgb) {
-    return metering_code(RGB_to_Y(rgb));
+    return metering_code(rgb_to_luminance(rgb));
 }
 
 float metering_max_rgb(vec3 rgb) {
@@ -2184,7 +2184,7 @@ float J_to_I(float J) {
     return (J + d0) / (1.0 + d - d * (J + d0));
 }
 
-float RGB_to_Y(vec3 rgb) {
+float rgb_to_luminance(vec3 rgb) {
     const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
     return dot(rgb, coefficients);
 }
@@ -2282,7 +2282,7 @@ Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
     float pq = sanitize_metadata_pq(max_pq_y);
     if (pq > 0.0) return Metric(pq, SOURCE_PQ_Y);
     if (has_scene_peak) {
-        return Metric(metadata_nits_to_pq(RGB_to_Y(scene_rgb)), SOURCE_SCENE_RGB);
+        return Metric(metadata_nits_to_pq(rgb_to_luminance(scene_rgb)), SOURCE_SCENE_RGB);
     }
     float cll = sanitize_metadata_nits(max_cll);
     if (cll > 0.0) return Metric(metadata_nits_to_pq(cll), SOURCE_MAX_CLL);
@@ -2373,6 +2373,16 @@ ResolvedMetering resolve_metering_metrics(bool use_measured) {
     return metrics;
 }
 
+// Exposure calibration is independent of the color and tone profiles.
+// Solve EV from physical luminance, using neutral J for the anchor and cap.
+float luminance_to_exposure_lightness(float nits) {
+    return I_to_J(iz_eotf_inv(nits));
+}
+
+float exposure_lightness_to_luminance(float lightness) {
+    return iz_eotf(J_to_I(lightness));
+}
+
 float calculate_content_white_exposure(ResolvedMetering metrics) {
     float median = max(pq_eotf(metrics.median), 0.0);
     float diffuse_white = max(pq_eotf(metrics.diffuse_white), 1e-6);
@@ -2381,14 +2391,14 @@ float calculate_content_white_exposure(ResolvedMetering metrics) {
     // peak, with all three quantities expressed in neutral J lightness.
     // The median cap keeps bright highlights from setting content white
     // too high relative to the midtones.
-    float median_j = I_to_J(iz_eotf_inv(median));
-    float maximum_j = I_to_J(iz_eotf_inv(pw));
-    float content_white_j = min(
-        I_to_J(iz_eotf_inv(diffuse_white)),
-        min(1.5 * median_j, maximum_j)
+    float median_lightness = luminance_to_exposure_lightness(median);
+    float maximum_lightness = luminance_to_exposure_lightness(pw);
+    float white_lightness = min(
+        luminance_to_exposure_lightness(diffuse_white),
+        min(1.5 * median_lightness, maximum_lightness)
     );
     float content_white = max(
-        iz_eotf(J_to_I(max(content_white_j, 0.0))),
+        exposure_lightness_to_luminance(max(white_lightness, 0.0)),
         1e-6
     );
 
@@ -2472,11 +2482,8 @@ float histogram_negative_exposure_limit(
 // Using metrics.average instead would blend PQ values before exposure solving
 // and would bypass the distinct constraints of the two branches.
 float calculate_auto_exposure(ResolvedMetering metrics) {
-    float reference_iz = iz_eotf_inv(reference_white);
-    float reference_j = I_to_J(reference_iz);
-    float anchor_j = auto_exposure_anchor * reference_j;
-    float anchor_iz = J_to_I(anchor_j);
-    float anchor = iz_eotf(anchor_iz);
+    float white = luminance_to_exposure_lightness(reference_white);
+    float anchor = exposure_lightness_to_luminance(auto_exposure_anchor * white);
 
     float histogram_average = max(
         pq_eotf(metrics.histogram_average),
@@ -2913,15 +2920,15 @@ ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float s
     );
 }
 
+// Tone profile. Encode physical neutral anchors on the same axis as the
+// atlas. For Jzazbz the appearance compensation vanishes on neutrals.
+float luminance_to_tone(float nits) {
+    return I_to_J(iz_eotf_inv(nits));
+}
+
 void publish_curve_input_range(ExposedPQRange endpoints) {
-    // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
-    // The input range includes the output black and white anchors.
-    input_max_j = max(
-        I_to_J(iz_eotf_inv(pq_eotf(endpoints.peak_rgb))), output_max_j
-    );
-    input_min_j = min(
-        I_to_J(iz_eotf_inv(pq_eotf(endpoints.black))), output_min_j
-    );
+    input_max_tone = max(luminance_to_tone(pq_eotf(endpoints.peak_rgb)), output_max_tone);
+    input_min_tone = min(luminance_to_tone(pq_eotf(endpoints.black)), output_min_tone);
 }
 
 struct ExposureTarget {
@@ -3031,11 +3038,11 @@ void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
 const float REVERSE_LUT_HK_LIGHTNESS_MARGIN = 0.0096;
 
 void publish_output_lightness_range() {
-    output_max_j = I_to_J(iz_eotf_inv(reference_white));
-    output_min_j = contrast_ratio > 0.0
-        ? I_to_J(iz_eotf_inv(reference_white / contrast_ratio))
+    output_max_tone = luminance_to_tone(reference_white);
+    output_min_tone = contrast_ratio > 0.0
+        ? luminance_to_tone(reference_white / contrast_ratio)
         : 0.0;
-    output_reverse_max_jhk = output_max_j +
+    reverse_max_tone = output_max_tone +
         hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
 }
 
@@ -3129,7 +3136,9 @@ vec3 iz_eotf(vec3 x) {
     return pow(max(t - c1, 0.0) / (c2 - c3 * t), vec3(1.0 / m1)) * pw;
 }
 
-vec3 RGB_to_XYZ(vec3 RGB) {
+// RGB profile. XYZ and RGB here both carry absolute light. The two
+// metering passes use this matrix's Y row in rgb_to_luminance().
+vec3 rgb_to_xyz(vec3 RGB) {
     const mat3 M = mat3(
         0.6369580483012914, 0.14461690358620832,  0.1688809751641721,
         0.2627002120112671, 0.6779980715188708,   0.05930171646986196,
@@ -3138,7 +3147,7 @@ vec3 RGB_to_XYZ(vec3 RGB) {
     return RGB * M;
 }
 
-vec3 XYZ_to_RGB(vec3 XYZ) {
+vec3 xyz_to_rgb(vec3 XYZ) {
     const mat3 M = mat3(
          1.716651187971268, -0.355670783776392, -0.25336628137366,
         -0.666684351832489,  1.616481236634939,  0.0157685458139111,
@@ -3273,72 +3282,71 @@ float hke_fh(float h) {
     return result * hk_effect_compensate_scaling;
 }
 
+// WorkingColor exists before appearance compensation. The forward atlas
+// packs the compensated tone coordinate followed by two chroma components.
+struct WorkingColor {
+    float lightness;
+    vec2 chroma;
+};
+
+// Jzazbz profile with the optimized LMS-to-Iab matrix (CIC 2017).
+// [Perceptually uniform color space for image signals including high dynamic range and wide gamut](https://doi.org/10.1364/OE.25.015131)
+WorkingColor xyz_to_working(vec3 xyz) {
+    vec3 lms = XYZ_to_LMS(XYZ_to_XYZm(xyz));
+    vec3 iab = LMS_to_Iab_optimized(iz_eotf_inv(max(lms, vec3(0.0))));
+    return WorkingColor(I_to_J(iab.x), iab.yz);
+}
+
+vec3 working_to_xyz(WorkingColor color) {
+    vec3 iab = vec3(J_to_I(color.lightness), color.chroma);
+    vec3 lms = iz_eotf(max(Iab_to_LMS_optimized(iab), vec3(0.0)));
+    return XYZm_to_XYZ(LMS_to_XYZ(lms));
+}
+
+float working_chroma(WorkingColor color) {
+    return length(color.chroma);
+}
+
+float working_hue(WorkingColor color) {
+    return all(equal(color.chroma, vec2(0.0))) ? 0.0 : atan(color.chroma.y, color.chroma.x);
+}
+
 // The H-K lightness index of the form J + C * f(h).
 // [Predicting the lightness of chromatic object colors using CIELAB](https://doi.org/10.1002/col.5080160608)
-float J_to_Jhk(vec3 JCh) {
-    float J = JCh.x;
-    float C = JCh.y;
-    float h = JCh.z;
-    return J + C * hke_fh(h);
+float appearance_lift(WorkingColor color) {
+    return working_chroma(color) * hke_fh(working_hue(color));
 }
 
-float Jhk_to_J(vec3 JCh) {
-    float J = JCh.x;
-    float C = JCh.y;
-    float h = JCh.z;
-    return J - C * hke_fh(h);
-}
-
-vec3 Lab_to_LCh(vec3 Lab) {
-    float L = Lab.x;
-    float a = Lab.y;
-    float b = Lab.z;
-
-    float C = length(vec2(a, b));
-    float h = C == 0.0 ? 0.0 : atan(b, a);
-
-    return vec3(L, C, h);
-}
-
-vec3 LCh_to_Lab(vec3 LCh) {
-    float L = LCh.x;
-    float C = LCh.y;
-    float h = LCh.z;
-
-    C = max(C, 0.0);
-    float a = C * cos(h);
-    float b = C * sin(h);
-
-    return vec3(L, a, b);
-}
-
-// Jzazbz serves as the working space, with two deviations from the
-// paper's definition: the LMS-to-Iab matrix is the optimized variant
-// (see LMS_to_Iab_optimized, CIC 2017), and J is the H-K-compensated
-// lightness from J_to_Jhk.
-// [Perceptually uniform color space for image signals including high dynamic range and wide gamut](https://doi.org/10.1364/OE.25.015131)
-vec3 RGB_to_Jab(vec3 color) {
-    color *= reference_white;
-    color = RGB_to_XYZ(color);
-    color = XYZ_to_XYZm(color);
-    color = XYZ_to_LMS(color);
-    color = iz_eotf_inv(max(color, vec3(0.0)));
-    color = LMS_to_Iab_optimized(color);
-    color.x = I_to_J(color.x);
-    color.x = J_to_Jhk(Lab_to_LCh(color));
+WorkingColor apply_appearance_compensation(WorkingColor color) {
+    color.lightness += appearance_lift(color);
     return color;
 }
 
-vec3 Jab_to_RGB(vec3 color) {
-    color.x = Jhk_to_J(Lab_to_LCh(color));
-    color.x = J_to_I(color.x);
-    color = Iab_to_LMS_optimized(color);
-    color = iz_eotf(max(color, vec3(0.0)));
-    color = LMS_to_XYZ(color);
-    color = XYZm_to_XYZ(color);
-    color = XYZ_to_RGB(color);
-    color /= max(reference_white, 1e-6);
+WorkingColor remove_appearance_compensation(WorkingColor color) {
+    color.lightness -= appearance_lift(color);
     return color;
+}
+
+// The default tone axis is the compensated J coordinate. Keep both
+// directions explicit so another profile can reparameterize that axis.
+float working_to_tone(WorkingColor color) {
+    return color.lightness;
+}
+
+WorkingColor apply_tone_lightness(float tone, vec2 chroma) {
+    return WorkingColor(tone, chroma);
+}
+
+vec3 relative_rgb_to_tone_color(vec3 relative_rgb) {
+    vec3 xyz = rgb_to_xyz(relative_rgb * reference_white);
+    WorkingColor color = apply_appearance_compensation(xyz_to_working(xyz));
+    return vec3(working_to_tone(color), color.chroma);
+}
+
+vec3 tone_color_to_relative_rgb(vec3 tone_color) {
+    WorkingColor color = apply_tone_lightness(tone_color.x, tone_color.yz);
+    vec3 xyz = working_to_xyz(remove_appearance_compensation(color));
+    return xyz_to_rgb(xyz) / max(reference_white, 1e-6);
 }
 
 float f_slope(float x0, float y0, float x1, float y1) {
@@ -3417,10 +3425,10 @@ float f_shoulder_rational(
 }
 
 float evaluate_tone_curve(float x) {
-    float iw = input_max_j;
-    float ib = input_min_j;
-    float ow = output_max_j;
-    float ob = output_min_j;
+    float iw = input_max_tone;
+    float ib = input_min_tone;
+    float ow = output_max_tone;
+    float ob = output_min_tone;
     float midgray   = 0.5 * ow;
     float shadow    = mix(midgray, ob, shadow_weight);
     float highlight = mix(midgray, ow, highlight_weight);
@@ -3539,7 +3547,7 @@ float decode_signed_coordinate(float coordinate, float limit) {
 }
 
 vec3 lut_coordinates_to_LAB(vec3 coordinates) {
-    float L = mix(output_min_j, output_reverse_max_jhk, coordinates.x);
+    float L = mix(output_min_tone, reverse_max_tone, coordinates.x);
     float a_ratio = decode_signed_coordinate(coordinates.y, A_RATIO_LIMIT);
     float b_ratio = decode_signed_coordinate(coordinates.z, B_RATIO_LIMIT);
     return vec3(L, a_ratio * L, b_ratio * L);
@@ -3576,13 +3584,13 @@ void store_atlas(ivec2 atlas_position, vec3 value) {
 void generate_RGB_to_LAB_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_RGB_lut_coordinates(atlas_position);
     vec3 relative_rgb = lut_coordinates_to_relative_rgb(coordinates);
-    store_atlas(atlas_position, RGB_to_Jab(relative_rgb));
+    store_atlas(atlas_position, relative_rgb_to_tone_color(relative_rgb));
 }
 
 void generate_LAB_to_RGB_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_LAB_lut_coordinates(atlas_position);
     vec3 lab = lut_coordinates_to_LAB(coordinates);
-    store_atlas(atlas_position, Jab_to_RGB(lab));
+    store_atlas(atlas_position, tone_color_to_relative_rgb(lab));
 }
 
 bool finite_float(float value) {
@@ -3803,7 +3811,7 @@ void hook() {
                 float(BOUNDARY_HUE_INTERVALS);
     vec2 direction = vec2(cos(hue), sin(hue));
 
-    float boundary = position.y == 0 && output_min_j <= 0.0
+    float boundary = position.y == 0 && output_min_tone <= 0.0
         ? find_black_row_chroma_boundary(direction)
         : find_chroma_boundary(direction, position.y);
 
@@ -4480,11 +4488,11 @@ void hook() {
     // sample_highlight_band reaches down to 0.5 - 0.12 * 1.5 = 0.32 of
     // white. Its lower bound rises with Jhk, so 0.25 leaves room for
     // half-float rounding of the guide.
-    if (j < 0.25 * output_max_j) {
+    if (j < 0.25 * output_max_tone) {
         imageStore(out_image, p, vec4(j, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
+    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_tone + j), 1e-5);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4664,8 +4672,8 @@ float encode_signed_coordinate(float value, float limit) {
 }
 
 float encode_output_lightness(float lightness) {
-    float range = max(output_reverse_max_jhk - output_min_j, 1e-6);
-    return clamp((lightness - output_min_j) / range, 0.0, 1.0);
+    float range = max(reverse_max_tone - output_min_tone, 1e-6);
+    return clamp((lightness - output_min_tone) / range, 0.0, 1.0);
 }
 
 vec3 RGB_to_lut_coordinates(vec3 exposed_rgb) {
@@ -4871,8 +4879,8 @@ vec2 chroma_correction(vec2 ab, float l1, float l2) {
 }
 
 float highlight_detail_weight(float j) {
-    float knee = mix(0.5 * output_max_j, output_max_j, highlight_weight);
-    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_j, 1e-5), j);
+    float knee = mix(0.5 * output_max_tone, output_max_tone, highlight_weight);
+    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_tone, 1e-5), j);
     return detail_recovery * shoulder;
 }
 
@@ -4890,14 +4898,14 @@ float sample_highlight_band(float j) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - j) / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
+    vec4 distance = (guide - j) / max(DETAIL_RANGE_SCALE * (output_max_tone + j), 1e-5);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
 
 float recover_highlight_lightness(float j, float mapped, float weight) {
     float detail = sample_highlight_band(j);
-    float floor_j = max(0.004 * output_max_j, 1e-6);
+    float floor_j = max(0.004 * output_max_tone, 1e-6);
     if (abs(detail) <= floor_j) {
         return mapped;
     }
@@ -4912,7 +4920,7 @@ float recover_highlight_lightness(float j, float mapped, float weight) {
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
-    float room = max(min(output_max_j - mapped, mapped - output_min_j), 0.0);
+    float room = max(min(output_max_tone - mapped, mapped - output_min_tone), 0.0);
     return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
