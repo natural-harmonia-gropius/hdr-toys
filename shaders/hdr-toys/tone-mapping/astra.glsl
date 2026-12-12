@@ -5708,6 +5708,18 @@ vec4 draw_vectorscope(vec2 px) {
 
 const int PREVIEW_METRICS_CHARACTERS =
     preview_metrics_glyphs.length() / preview_metrics_colors.length();
+const float PREVIEW_METRICS_WIDTH = float(PREVIEW_METRICS_CHARACTERS) *
+                                    (CHAR_W + SPACING) - SPACING;
+
+// The three panels share a left edge. Include plot filtering support before
+// skipping the panel code and its buffer reads across the rest of the frame.
+bool in_preview_strip(float x) {
+    float charts = max(PREVIEW_HISTOGRAM_EXTENT, PREVIEW_VECTORSCOPE_EXTENT);
+    float width = max(charts, PREVIEW_METRICS_WIDTH * SCALE);
+    float padding = PAD * SCALE + 0.5 / preview_scale();
+    float local = x - MARGIN * SCALE;
+    return local >= -padding && local <= width + padding;
+}
 
 // Integrate premultiplied text color and coverage in font coordinates.
 vec4 metrics_text_coverage(vec2 position, ivec2 breaks, int text_height) {
@@ -5751,8 +5763,7 @@ vec4 draw_metrics_panel(vec2 px, float layout_height) {
     ivec2 breaks = ivec2(preview_metrics_breaks);
     int gaps = int(breaks.x < row_count) + int(breaks.y < row_count);
     int height = (row_count - 1) * int(LINE_H) + int(CHAR_H) + gaps * METRIC_GROUP_GAP;
-    float width = float(PREVIEW_METRICS_CHARACTERS) * (CHAR_W + SPACING) - SPACING;
-    vec2 size = vec2(width, float(height)) * SCALE;
+    vec2 size = vec2(PREVIEW_METRICS_WIDTH, float(height)) * SCALE;
     vec2 o0 = vec2(MARGIN * SCALE, layout_height - MARGIN * SCALE - size.y);
     vec2 panel_min = o0 - vec2(PAD * SCALE);
     vec2 panel_max = o0 + size + vec2(PAD * SCALE);
@@ -5797,9 +5808,11 @@ vec4 render_metering_preview() {
     if (metered_show_matrix > 0u) {
         color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
-    color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
-    color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
-    color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px, layout_size.y));
+    if (in_preview_strip(px.x)) {
+        color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
+        color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
+        color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px, layout_size.y));
+    }
 
     return color;
 }
