@@ -2299,18 +2299,26 @@ struct Metric {
     uint source;
 };
 
-struct ResolvedMetering {
-    // Intensity constrains exposure. The RGB peak sets the curve input white.
-    // Luminances are normalized PQ, matrix_weight is a linear fraction.
+// Intensity constrains exposure. The RGB peak sets the curve input white.
+// All luminances are normalized PQ, matrix_weight is a linear fraction.
+struct MeteringRange {
     Metric maximum;
     Metric max_rgb;
     Metric minimum;
-    Metric average;
-    float histogram_average;
-    float matrix_average;
+};
+
+struct MeteringAverage {
+    Metric mean;
+    float histogram;
+    float matrix;
     float matrix_weight;
     float median;
     float diffuse_white;
+};
+
+struct ResolvedMetering {
+    MeteringRange range;
+    MeteringAverage average;
 };
 
 // Clamp positive measurements; preserve zero as the missing-value sentinel.
@@ -2320,17 +2328,17 @@ float clamp_measured(float value, float lower, float upper) {
 
 // Bound measured averages and percentiles by the robust intensity range.
 // In level-1 mixed mode, the average may come from metadata.
-void normalize_metering_metrics(inout ResolvedMetering metrics) {
-    float high = metrics.maximum.value;
-    float low = min(metrics.minimum.value, high);
-    metrics.max_rgb.value = max(metrics.max_rgb.value, high);
-    metrics.minimum.value = low;
-    metrics.average.value = clamp_measured(metrics.average.value, low, high);
-    metrics.histogram_average = clamp_measured(metrics.histogram_average, low, high);
-    metrics.matrix_average = clamp_measured(metrics.matrix_average, low, high);
-    metrics.median = clamp_measured(metrics.median, low, high);
-    // Keep P80 at or above P50.
-    metrics.diffuse_white = clamp_measured(metrics.diffuse_white, metrics.median, high);
+ResolvedMetering normalize_metering_metrics(MeteringRange range, MeteringAverage average) {
+    float high = range.maximum.value;
+    float low = min(range.minimum.value, high);
+    range.max_rgb.value = max(range.max_rgb.value, high);
+    range.minimum.value = low;
+    average.mean.value = clamp_measured(average.mean.value, low, high);
+    average.histogram = clamp_measured(average.histogram, low, high);
+    average.matrix = clamp_measured(average.matrix, low, high);
+    average.median = clamp_measured(average.median, low, high);
+    average.diffuse_white = clamp_measured(average.diffuse_white, average.median, high);
+    return ResolvedMetering(range, average);
 }
 
 // mpv's gpu-next supplies static and dynamic HDR metadata as shader parameters.
@@ -2358,76 +2366,52 @@ Metric metadata_average() {
     return Metric(0.0, SOURCE_NONE);
 }
 
-// Decode the storage representation only for a current output observation.
-// All intensities here are normalized PQ, before source selection and bounds.
-struct MeteringObservation {
-    bool use_average;
-    float maximum;
-    float max_rgb;
-    float minimum;
-    float average;
-    float histogram_average;
-    float matrix_average;
-    float matrix_weight;
-    float median;
-    float diffuse_white;
-};
+// Decode each part of the observation only if it contributes to output.
+MeteringRange read_measured_range() {
+    return MeteringRange(
+        Metric(to_float(metered_max_i), SOURCE_MEASURED),
+        Metric(uintBitsToFloat(metered_max_rgb), SOURCE_MEASURED),
+        Metric(to_float(metered_min_i), SOURCE_MEASURED)
+    );
+}
 
-MeteringObservation read_metering_observation() {
-    return MeteringObservation(
-        metered_use_average > 0u, to_float(metered_max_i),
-        uintBitsToFloat(metered_max_rgb), to_float(metered_min_i),
-        to_float(metered_avg_i), sanitize_metadata_pq(metered_histogram_average),
+MeteringAverage read_measured_average() {
+    float mean = to_float(metered_avg_i);
+    return MeteringAverage(
+        Metric(mean, mean > 0.0 ? SOURCE_MEASURED : SOURCE_NONE),
+        sanitize_metadata_pq(metered_histogram_average),
         sanitize_metadata_pq(metered_matrix_average),
         sanitize_bounded(metered_matrix_blend, 0.0, 1.0),
         to_float(metered_median_i), to_float(metered_diffuse_white_i)
     );
 }
 
-ResolvedMetering resolve_metering_metrics(bool use_measured) {
-    ResolvedMetering metrics;
-    MeteringObservation observation;
-    if (use_measured) {
-        observation = read_metering_observation();
-        metrics.maximum = Metric(observation.maximum, SOURCE_MEASURED);
-        metrics.max_rgb = Metric(observation.max_rgb, SOURCE_MEASURED);
-        metrics.minimum = Metric(observation.minimum, SOURCE_MEASURED);
-    } else {
-        vec3 scene_rgb = sanitize_metadata_nits(vec3(scene_max_r, scene_max_g, scene_max_b));
-        bool has_scene_peak = any(greaterThan(scene_rgb, vec3(0.0)));
-        metrics.maximum = metadata_peak(scene_rgb, has_scene_peak);
-        if (has_scene_peak) {
-            float peak = max(max(scene_rgb.r, scene_rgb.g), scene_rgb.b);
-            metrics.max_rgb = Metric(metadata_nits_to_pq(peak), SOURCE_SCENE_RGB);
-        } else {
-            // The curve reuses the intensity peak when RGB is unavailable.
-            metrics.max_rgb = Metric(metrics.maximum.value, SOURCE_DERIVED);
-        }
-        float black = sanitize_metadata_nits(min_luma);
-        metrics.minimum = Metric(
-            metadata_nits_to_pq(black), black > 0.0 ? SOURCE_MASTERING : SOURCE_DEFAULT
-        );
-    }
+MeteringRange resolve_range(bool use_measured) {
+    if (use_measured) return read_measured_range();
 
-    if (use_measured && observation.use_average) {
-        metrics.average = Metric(observation.average,
-            observation.average > 0.0 ? SOURCE_MEASURED : SOURCE_NONE);
-        metrics.histogram_average = observation.histogram_average;
-        metrics.matrix_average = observation.matrix_average;
-        metrics.matrix_weight = observation.matrix_weight;
-        metrics.median = observation.median;
-        metrics.diffuse_white = observation.diffuse_white;
-    } else {
-        // Level 1 can use measured endpoints with a metadata average.
-        metrics.average = metadata_average();
-        metrics.histogram_average = metrics.average.value;
-        metrics.matrix_average = metrics.average.value;
-        metrics.matrix_weight = 0.0;
-        metrics.median = 0.0;
-        metrics.diffuse_white = 0.0;
+    vec3 scene_rgb = sanitize_metadata_nits(vec3(scene_max_r, scene_max_g, scene_max_b));
+    bool has_scene_peak = any(greaterThan(scene_rgb, vec3(0.0)));
+    Metric maximum = metadata_peak(scene_rgb, has_scene_peak);
+    Metric max_rgb = Metric(maximum.value, SOURCE_DERIVED);
+    if (has_scene_peak) {
+        float peak = max(max(scene_rgb.r, scene_rgb.g), scene_rgb.b);
+        max_rgb = Metric(metadata_nits_to_pq(peak), SOURCE_SCENE_RGB);
     }
-    normalize_metering_metrics(metrics);
-    return metrics;
+    float black = sanitize_metadata_nits(min_luma);
+    Metric minimum = Metric(
+        metadata_nits_to_pq(black), black > 0.0 ? SOURCE_MASTERING : SOURCE_DEFAULT
+    );
+    return MeteringRange(maximum, max_rgb, minimum);
+}
+
+MeteringAverage resolve_average(bool use_measured) {
+    if (use_measured && metered_use_average > 0u) return read_measured_average();
+    Metric mean = metadata_average();
+    return MeteringAverage(mean, mean.value, mean.value, 0.0, 0.0, 0.0);
+}
+
+ResolvedMetering resolve_metering_metrics(bool use_measured) {
+    return normalize_metering_metrics(resolve_range(use_measured), resolve_average(use_measured));
 }
 
 // Exposure calibration is independent of the color and tone profiles.
@@ -2440,9 +2424,9 @@ float exposure_lightness_to_luminance(float lightness) {
     return iz_eotf(J_to_I(lightness));
 }
 
-float calculate_content_white_exposure(ResolvedMetering metrics) {
-    float median = max(pq_eotf(metrics.median), 0.0);
-    float diffuse_white = max(pq_eotf(metrics.diffuse_white), 1e-6);
+float calculate_content_white_exposure(MeteringAverage average) {
+    float median = max(pq_eotf(average.median), 0.0);
+    float diffuse_white = max(pq_eotf(average.diffuse_white), 1e-6);
 
     // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
     // peak, with all three quantities expressed in neutral J lightness.
@@ -2464,15 +2448,15 @@ float calculate_content_white_exposure(ResolvedMetering metrics) {
 
 float constrain_exposure_to_content_white(
     float exposure,
-    ResolvedMetering metrics
+    MeteringAverage average
 ) {
     if (AUTO_EXPOSURE_WHITE_CONSTRAINT <= 0.0 ||
-        metrics.median <= 0.0 ||
-        metrics.diffuse_white <= 0.0) {
+        average.median <= 0.0 ||
+        average.diffuse_white <= 0.0) {
         return exposure;
     }
 
-    float content_white_exposure = calculate_content_white_exposure(metrics);
+    float content_white_exposure = calculate_content_white_exposure(average);
     bool constrains_negative = exposure < 0.0 &&
                                content_white_exposure <= 0.0 &&
                                content_white_exposure > exposure;
@@ -2510,12 +2494,12 @@ float limit_average_exposure(
 
 // Limit histogram-branch darkening by the retained highlight headroom.
 float histogram_negative_exposure_limit(
-    ResolvedMetering metrics,
+    MeteringAverage average,
     float maximum
 ) {
     float histogram_negative_limit = auto_exposure_limit_negative;
-    bool has_content_white = metrics.median > 0.0 &&
-                             metrics.diffuse_white > 0.0;
+    bool has_content_white = average.median > 0.0 &&
+                             average.diffuse_white > 0.0;
     if (AUTO_EXPOSURE_HEADROOM_RETENTION > 0.0 && has_content_white) {
         float highlight_headroom = max(
             log2(maximum / max(reference_white, 1e-6)),
@@ -2536,19 +2520,19 @@ float histogram_negative_exposure_limit(
 }
 
 // Solve and constrain the two exposures separately, then blend in EV space.
-// Using metrics.average instead would blend PQ values before exposure solving
+// Using metrics.average.mean instead would blend PQ values before exposure solving
 // and would bypass the distinct constraints of the two branches.
 float calculate_auto_exposure(ResolvedMetering metrics) {
     float white = luminance_to_exposure_lightness(reference_white);
     float anchor = exposure_lightness_to_luminance(auto_exposure_anchor * white);
 
     float histogram_average = max(
-        pq_eotf(metrics.histogram_average),
+        pq_eotf(metrics.average.histogram),
         1e-6
     );
-    float matrix_average = max(pq_eotf(metrics.matrix_average), 1e-6);
-    float maximum = max(pq_eotf(metrics.maximum.value), 1e-6);
-    float minimum = max(pq_eotf(metrics.minimum.value), 1e-6);
+    float matrix_average = max(pq_eotf(metrics.average.matrix), 1e-6);
+    float maximum = max(pq_eotf(metrics.range.maximum.value), 1e-6);
+    float minimum = max(pq_eotf(metrics.range.minimum.value), 1e-6);
 
     float histogram_exposure = log2(anchor / histogram_average);
     float matrix_exposure = log2(anchor / matrix_average);
@@ -2557,11 +2541,11 @@ float calculate_auto_exposure(ResolvedMetering metrics) {
     // matrix branch weights subjects within the same active picture.
     histogram_exposure = constrain_exposure_to_content_white(
         histogram_exposure,
-        metrics
+        metrics.average
     );
 
     float histogram_negative_limit = histogram_negative_exposure_limit(
-        metrics,
+        metrics.average,
         maximum
     );
 
@@ -2583,7 +2567,7 @@ float calculate_auto_exposure(ResolvedMetering metrics) {
     return mix(
         histogram_exposure,
         matrix_exposure,
-        clamp(metrics.matrix_weight, 0.0, 1.0)
+        clamp(metrics.average.matrix_weight, 0.0, 1.0)
     );
 }
 
@@ -2592,12 +2576,12 @@ const uint EXPOSURE_MANUAL = 1u;
 const uint EXPOSURE_AUTO_METADATA = 2u;
 const uint EXPOSURE_AUTO_MEASURED = 3u;
 
-uint exposure_mode(ResolvedMetering metrics) {
+uint exposure_mode(Metric mean) {
     if (exposure_value != 0.0) return EXPOSURE_MANUAL;
-    if (!(metrics.average.value > 0.0 && auto_exposure_anchor > 0.0)) {
+    if (!(mean.value > 0.0 && auto_exposure_anchor > 0.0)) {
         return EXPOSURE_OFF;
     }
-    return metrics.average.source == SOURCE_MEASURED
+    return mean.source == SOURCE_MEASURED
         ? EXPOSURE_AUTO_MEASURED : EXPOSURE_AUTO_METADATA;
 }
 
@@ -2680,26 +2664,19 @@ void dsm_clear_response(FrameContext frame) {
     scene_observation_pts = floatBitsToUint(frame.pts);
 }
 
-// Only this unconditional pass can invalidate an owner skipped by its gate.
-// The next region/DSM update will initialize from a fresh observation.
-void invalidate_region_history() {
-    region_valid = 0u;
-}
-
-void invalidate_scene_history(FrameContext frame) {
-    dsm_valid = 0u;
-    dsm_clear_response(frame);
-}
-
 // REGION_HISTORY starts zeroed, including on a first frame without a map.
-// Consume each observation once. Clear the response when the detector was
-// skipped, so an obsolete posterior or a same-PTS cut cannot leak through.
-bool consume_output_observation(FrameContext frame) {
-    bool map_ready = region_map_ready > 0u;
-    region_map_ready = 0u;
-    if (!map_ready) invalidate_region_history();
-    if (!map_ready || metered_observe_scene == 0u) invalidate_scene_history(frame);
-    return map_ready && region_for_output > 0u;
+// A diagnostic observation may feed the scopes without affecting the output.
+struct ObservationAvailability {
+    bool map_ready;
+    bool for_output;
+    bool scene;
+};
+
+ObservationAvailability read_observation_availability() {
+    bool ready = region_map_ready > 0u;
+    return ObservationAvailability(
+        ready, ready && region_for_output > 0u, ready && metered_observe_scene > 0u
+    );
 }
 
 OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured) {
@@ -2885,6 +2862,17 @@ void record_curve_history(FrameContext frame, vec2 endpoints) {
 // PTS identifies a video frame, not the user's rendering controls. Compare
 // before either history can take its same-PTS shortcut. Preview-only controls
 // never invalidate the output. Each measurement pass owns its observation clock.
+struct ControlSnapshot {
+    uvec4 metering;
+    vec4 exposure;
+    vec2 temporal;
+    vec4 shape;
+    float contrast;
+    float white;
+    float display_contrast;
+    float offset;
+};
+
 struct ControlChanges {
     bool metering;
     bool exposure;
@@ -2894,41 +2882,73 @@ struct ControlChanges {
     bool temporal;
 };
 
-ControlChanges snapshot_controls() {
-    vec4 exposure = vec4(exposure_value, auto_exposure_anchor,
-                         auto_exposure_limit_negative, auto_exposure_limit_positive);
-    uvec4 metering = uvec4(enable_metering, force_metering, auto_exposure_limit_input,
-                           uint(spatial_stable_level));
-    vec2 temporal = vec2(temporal_stable_duration, float(temporal_stable_scene_change));
-    vec4 shape = vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot);
-    vec4 output_controls = vec4(contrast_bias, reference_white, contrast_ratio, exposure_value_offset);
-    ControlChanges changes = ControlChanges(
-        any(notEqual(metering, previous_metering_controls)),
-        any(notEqual(exposure, previous_exposure_controls)) ||
-            reference_white != previous_output_controls.y,
-        exposure_value_offset != previous_output_controls.w,
-        any(notEqual(shape, previous_shape_controls)) || contrast_bias != previous_output_controls.x,
-        any(notEqual(output_controls.yz, previous_output_controls.yz)),
-        any(notEqual(temporal, previous_temporal_controls))
+ControlSnapshot read_controls() {
+    return ControlSnapshot(
+        uvec4(enable_metering, force_metering, auto_exposure_limit_input, uint(spatial_stable_level)),
+        vec4(exposure_value, auto_exposure_anchor,
+             auto_exposure_limit_negative, auto_exposure_limit_positive),
+        vec2(temporal_stable_duration, float(temporal_stable_scene_change)),
+        vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot),
+        contrast_bias, reference_white, contrast_ratio, exposure_value_offset
     );
-    previous_exposure_controls = exposure;
-    previous_metering_controls = metering;
-    previous_temporal_controls = temporal;
-    previous_shape_controls = shape;
-    previous_output_controls = output_controls;
-    return changes;
+}
+
+// Only these two functions know how the display controls are packed.
+ControlSnapshot read_previous_controls() {
+    return ControlSnapshot(
+        previous_metering_controls, previous_exposure_controls,
+        previous_temporal_controls, previous_shape_controls,
+        previous_output_controls.x, previous_output_controls.y,
+        previous_output_controls.z, previous_output_controls.w
+    );
+}
+
+void commit_controls(ControlSnapshot controls) {
+    previous_metering_controls = controls.metering;
+    previous_exposure_controls = controls.exposure;
+    previous_temporal_controls = controls.temporal;
+    previous_shape_controls = controls.shape;
+    previous_output_controls = vec4(
+        controls.contrast, controls.white, controls.display_contrast, controls.offset
+    );
+}
+
+ControlChanges compare_controls(ControlSnapshot previous, ControlSnapshot current) {
+    bool white_changed = previous.white != current.white;
+    return ControlChanges(
+        any(notEqual(previous.metering, current.metering)),
+        any(notEqual(previous.exposure, current.exposure)) || white_changed,
+        previous.offset != current.offset,
+        any(notEqual(previous.shape, current.shape)) || previous.contrast != current.contrast,
+        white_changed || previous.display_contrast != current.display_contrast,
+        any(notEqual(previous.temporal, current.temporal))
+    );
 }
 
 struct HistoryInvalidation {
+    bool region;
+    bool scene;
     bool exposure;
     bool curve;
 };
 
-// Send requests to the owners. A curve-only edit leaves measured EV intact.
-HistoryInvalidation history_invalidation(ControlChanges changes) {
+// A curve-only edit leaves measured EV intact. Skipped observations
+// invalidate just the corresponding histories, even during a redraw.
+HistoryInvalidation history_invalidation(ControlChanges changes, ObservationAvailability available) {
     bool exposure = changes.metering || changes.exposure || changes.temporal;
     bool curve = exposure || changes.compensation || changes.curve || changes.display;
-    return HistoryInvalidation(exposure, curve);
+    return HistoryInvalidation(!available.map_ready, !available.scene, exposure, curve);
+}
+
+// Only the unconditional metadata pass can retire a skipped producer.
+// Consume the ready flag once and clear any latched, obsolete cut response.
+void retire_observation(FrameContext frame, HistoryInvalidation reset) {
+    region_map_ready = 0u;
+    if (reset.region) region_valid = 0u;
+    if (reset.scene) {
+        dsm_valid = 0u;
+        dsm_clear_response(frame);
+    }
 }
 
 struct CurvePolicy {
@@ -3012,7 +3032,7 @@ struct ExposureResult {
 };
 
 ExposureTarget calculate_exposure_target(ResolvedMetering metrics) {
-    uint mode = exposure_mode(metrics);
+    uint mode = exposure_mode(metrics.average.mean);
     bool automatic = mode == EXPOSURE_AUTO_MEASURED || mode == EXPOSURE_AUTO_METADATA;
     return ExposureTarget(mode, automatic ? calculate_auto_exposure(metrics) : exposure_value);
 }
@@ -3045,19 +3065,19 @@ ExposureResult finalize_exposure(
     );
     float scale = exp2(final_ev);
     ExposedPQRange endpoints = expose_curve_endpoints(
-        metrics.minimum.value, metrics.max_rgb.value, scale
+        metrics.range.minimum.value, metrics.range.max_rgb.value, scale
     );
     bool measured_auto = target.mode == EXPOSURE_AUTO_MEASURED;
     return ExposureResult(
         target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protected_frame,
-        measured_auto && metrics.matrix_weight < 1.0,
-        measured_auto && metrics.matrix_weight > 0.0
+        measured_auto && metrics.average.matrix_weight < 1.0,
+        measured_auto && metrics.average.matrix_weight > 0.0
     );
 }
 
-bool has_authored_curve_input(ResolvedMetering metrics, ExposureResult exposure) {
+bool has_authored_curve_input(MeteringRange range, ExposureResult exposure) {
     return exposure.mode == EXPOSURE_AUTO_METADATA ||
-           is_dynamic_source(metrics.maximum.source) || is_dynamic_source(metrics.max_rgb.source);
+           is_dynamic_source(range.maximum.source) || is_dynamic_source(range.max_rgb.source);
 }
 
 // Publish only the selected input, participating branches and output.
@@ -3081,17 +3101,17 @@ void publish_metric(inout uint mask, uint slot, Metric metric) {
 
 void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
     uint mask = 0u;
-    publish_metric(mask, METRIC_MAX, m.maximum);
-    publish_metric(mask, METRIC_MIN, m.minimum);
-    publish_metric(mask, METRIC_AVG, m.average);
+    publish_metric(mask, METRIC_MAX, m.range.maximum);
+    publish_metric(mask, METRIC_MIN, m.range.minimum);
+    publish_metric(mask, METRIC_AVG, m.average.mean);
     if (e.use_histogram) {
-        publish_metric(mask, METRIC_HST, Metric(m.histogram_average, SOURCE_MEASURED));
+        publish_metric(mask, METRIC_HST, Metric(m.average.histogram, SOURCE_MEASURED));
     }
     if (e.use_matrix) {
-        publish_metric(mask, METRIC_MAT, Metric(m.matrix_average, SOURCE_MEASURED));
+        publish_metric(mask, METRIC_MAT, Metric(m.average.matrix, SOURCE_MEASURED));
     }
     if (e.use_histogram && e.use_matrix) {
-        publish_metric(mask, METRIC_MIX, Metric(m.matrix_weight, SOURCE_DERIVED));
+        publish_metric(mask, METRIC_MIX, Metric(m.average.matrix_weight, SOURCE_DERIVED));
     }
 
     // Participation stays stable across zero EV and coincident peaks.
@@ -3099,7 +3119,7 @@ void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
     if (exposure_active) {
         publish_metric(mask, METRIC_EV, Metric(e.final_ev, SOURCE_DERIVED));
     }
-    if (exposure_active || m.max_rgb.source != SOURCE_DERIVED) {
+    if (exposure_active || m.range.max_rgb.source != SOURCE_DERIVED) {
         publish_metric(mask, METRIC_EMX, Metric(e.endpoints.peak_rgb, SOURCE_DERIVED));
     }
     preview_active_mask = mask;
@@ -3132,20 +3152,23 @@ void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
 
 void update_metering_metadata() {
     FrameContext frame = read_frame_context();
-    ControlChanges changes = snapshot_controls();
-    HistoryInvalidation reset = history_invalidation(changes);
-    bool measured = consume_output_observation(frame);
-    OutputSceneResponse scene = read_output_scene_response(frame, measured);
+    ControlSnapshot controls = read_controls();
+    ControlChanges changes = compare_controls(read_previous_controls(), controls);
+    ObservationAvailability available = read_observation_availability();
+    HistoryInvalidation reset = history_invalidation(changes, available);
+    retire_observation(frame, reset);
 
-    ResolvedMetering metrics = resolve_metering_metrics(measured);
+    OutputSceneResponse scene = read_output_scene_response(frame, available.for_output);
+    ResolvedMetering metrics = resolve_metering_metrics(available.for_output);
     ExposureTarget target = calculate_exposure_target(metrics);
     ExposureDecision decision = update_exposure_history(frame, target, reset.exposure, scene);
     ExposureResult exposure = finalize_exposure(metrics, target, decision);
     CurvePolicy curve = update_curve_history(
-        frame, exposure.endpoints, has_authored_curve_input(metrics, exposure),
+        frame, exposure.endpoints, has_authored_curve_input(metrics.range, exposure),
         reset.curve, exposure.protected_frame, scene
     );
 
+    commit_controls(controls);
     publish_output_state(exposure, curve);
     if (preview_metering > 0u) {
         publish_preview_metrics(metrics, exposure);
