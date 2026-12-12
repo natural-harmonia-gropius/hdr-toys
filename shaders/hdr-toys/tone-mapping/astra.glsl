@@ -249,6 +249,9 @@
 //!VAR uint scene_observation_pts
 //!VAR uint scene_observation_valid
 //!VAR uint scene_hard_cut
+//!VAR float scene_confirmed_probability
+//!VAR float scene_boundary_age
+//!VAR float scene_boundary_confidence
 //!STORAGE
 
 //!BUFFER OUTPUT_TEMPORAL
@@ -1756,6 +1759,9 @@ void dsm_clear_response(FrameContext frame) {
     scene_fast_strength = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
+    scene_confirmed_probability = 0.0;
+    scene_boundary_age = 0.0;
+    scene_boundary_confidence = 0.0;
     scene_observation_valid = 0u;
     scene_observation_pts = floatBitsToUint(frame.pts);
 }
@@ -1989,12 +1995,20 @@ struct DsmPosterior {
 struct DsmResponse {
     float log_bayes;
     float strength;
-    bool hard_cut;
+    float confirmed_probability;
+    float boundary_age;
+    float boundary_confidence;
 };
+
+bool dsm_confirmed_cut(DsmResponse response) {
+    return response.confirmed_probability >= DSM_CUT_PROBABILITY;
+}
 
 DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     float short_mass = 0.0;
     float confirmed_mass = 0.0;
+    float peak_mass = 0.0;
+    float boundary_age = 0.0;
     // At low frame rates, allow the next observation to confirm a cut.
     float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
@@ -2008,6 +2022,10 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
             if (dsm_ages[i] > DSM_PTS_EPSILON &&
                 dsm_ages[i] < accepted_age - DSM_PTS_EPSILON) {
                 confirmed_mass += mass;
+                if (mass > peak_mass) {
+                    peak_mass = mass;
+                    boundary_age = dsm_ages[i];
+                }
             }
         }
     }
@@ -2015,8 +2033,11 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
-    bool hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY;
-    return DsmResponse(posterior.log_bayes, strength, hard_cut);
+    // Conditional on a recent eligible boundary, how much of the mass
+    // agrees on its most likely start time? Zero age means no candidate.
+    float confidence = confirmed_mass > 0.0 ? peak_mass / confirmed_mass : 0.0;
+    return DsmResponse(posterior.log_bayes, strength, clamp(confirmed_mass, 0.0, 1.0),
+                       boundary_age, clamp(confidence, 0.0, 1.0));
 }
 
 DsmPosterior dsm_finalize_posterior() {
@@ -2077,7 +2098,10 @@ void dsm_commit_history(FrameContext frame, float accepted_age) {
 void dsm_publish_scene_response(FrameContext frame, DsmResponse response) {
     scene_change_log_bayes = response.log_bayes;
     scene_fast_strength = response.strength;
-    scene_hard_cut = uint(response.hard_cut);
+    scene_confirmed_probability = response.confirmed_probability;
+    scene_boundary_age = response.boundary_age;
+    scene_boundary_confidence = response.boundary_confidence;
+    scene_hard_cut = uint(dsm_confirmed_cut(response));
     scene_observation_pts = floatBitsToUint(frame.pts);
     scene_observation_valid = 1u;
 }
@@ -2107,7 +2131,7 @@ void hook() {
         dsm_mass_terms(tid);
     }
     barrier();
-    DsmResponse response = DsmResponse(0.0, 0.0, false);
+    DsmResponse response = DsmResponse(0.0, 0.0, 0.0, 0.0, 0.0);
     float accepted_age = 0.0;
     if (tid == 0u) {
         if (dsm_bad_history > 0u) {
@@ -2120,7 +2144,7 @@ void hook() {
             dsm_log_kept = posterior.log_kept;
             accepted_age = dsm_accepted_age + dsm_dt;
             response = dsm_scene_response(posterior, accepted_age);
-            if (response.hard_cut) accepted_age = 0.0;
+            if (dsm_confirmed_cut(response)) accepted_age = 0.0;
         }
     }
     barrier();
@@ -2665,6 +2689,9 @@ void dsm_clear_response(FrameContext frame) {
     scene_fast_strength = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
+    scene_confirmed_probability = 0.0;
+    scene_boundary_age = 0.0;
+    scene_boundary_confidence = 0.0;
     scene_observation_valid = 0u;
     scene_observation_pts = floatBitsToUint(frame.pts);
 }
