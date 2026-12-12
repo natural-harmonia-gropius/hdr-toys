@@ -2853,12 +2853,6 @@ struct ExposedPQRange {
     float peak_rgb;
 };
 
-void record_curve_history(FrameContext frame, vec2 endpoints) {
-    curve_temporal_pts = floatBitsToUint(frame.pts);
-    curve_temporal_endpoints = endpoints;
-    curve_temporal_valid = 1u;
-}
-
 // PTS identifies a video frame, not the user's rendering controls. Compare
 // before either history can take its same-PTS shortcut. Preview-only controls
 // never invalidate the output. Each measurement pass owns its observation clock.
@@ -2884,7 +2878,8 @@ struct ControlChanges {
 
 ControlSnapshot read_controls() {
     return ControlSnapshot(
-        uvec4(enable_metering, force_metering, auto_exposure_limit_input, uint(spatial_stable_level)),
+        uvec4(enable_metering, force_metering,
+              auto_exposure_limit_input, uint(spatial_stable_level)),
         vec4(exposure_value, auto_exposure_anchor,
              auto_exposure_limit_negative, auto_exposure_limit_positive),
         vec2(temporal_stable_duration, float(temporal_stable_scene_change)),
@@ -2934,7 +2929,9 @@ struct HistoryInvalidation {
 
 // A curve-only edit leaves measured EV intact. Skipped observations
 // invalidate just the corresponding histories, even during a redraw.
-HistoryInvalidation history_invalidation(ControlChanges changes, ObservationAvailability available) {
+HistoryInvalidation history_invalidation(
+    ControlChanges changes, ObservationAvailability available
+) {
     bool exposure = changes.metering || changes.exposure || changes.temporal;
     bool curve = exposure || changes.compensation || changes.curve || changes.display;
     return HistoryInvalidation(!available.map_ready, !available.scene, exposure, curve);
@@ -2956,37 +2953,45 @@ struct CurvePolicy {
     float alpha;
 };
 
-CurvePolicy update_curve_history(
-    FrameContext frame, ExposedPQRange range, bool direct, bool reset,
-    bool protected_frame, OutputSceneResponse scene
+CurvePolicy curve_policy(
+    TemporalStep step, bool same_input, bool direct, bool protected_frame, OutputSceneResponse scene
 ) {
-    if (reset) curve_temporal_valid = 0u;
-    TemporalStep step = evaluate_temporal_step(
-        frame, curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
-        temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
-    );
-    vec2 endpoints = vec2(range.black, range.peak_rgb);
-    bool same_input = all(equal(endpoints, curve_temporal_endpoints));
-    uint action = output_history_action(
-        step, same_input, direct, protected_frame, scene.hard_cut
-    );
-    if (action == HISTORY_DIRECT) {
-        // Authored curves and invalid clocks leave no measured baseline.
-        curve_temporal_valid = 0u;
-        return CurvePolicy(action, 1.0);
-    }
-    if (action == HISTORY_BYPASS || action == HISTORY_HOLD) {
-        // A flash displays its target but preserves the samples and clock.
-        return CurvePolicy(action, 0.0);
-    }
-    record_curve_history(frame, endpoints);
-    if (action == HISTORY_RESET) return CurvePolicy(action, 1.0);
+    uint action = output_history_action(step, same_input, direct, protected_frame, scene.hard_cut);
+    if (action == HISTORY_DIRECT || action == HISTORY_RESET) return CurvePolicy(action, 1.0);
+    if (action != HISTORY_UPDATE) return CurvePolicy(action, 0.0);
 
     // One coefficient preserves monotonicity across the entire LUT.
     float time_scale = output_temporal_time_scale(
         CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE, scene.response_weight
     );
     return CurvePolicy(action, ramp_alpha(step.elapsed, time_scale));
+}
+
+void commit_curve_history(FrameContext frame, vec2 endpoints, uint action, bool reset) {
+    if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+        curve_temporal_pts = floatBitsToUint(frame.pts);
+        curve_temporal_endpoints = endpoints;
+        curve_temporal_valid = 1u;
+    } else if (action == HISTORY_DIRECT || reset) {
+        // Direct output leaves no baseline. A flash preserves the previous
+        // clock only if a control edit has not already invalidated it.
+        curve_temporal_valid = 0u;
+    }
+}
+
+CurvePolicy update_curve_history(
+    FrameContext frame, ExposedPQRange range, bool direct, bool reset,
+    bool protected_frame, OutputSceneResponse scene
+) {
+    TemporalStep step = evaluate_temporal_step(
+        frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
+        temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
+    );
+    vec2 endpoints = vec2(range.black, range.peak_rgb);
+    bool same_input = all(equal(endpoints, curve_temporal_endpoints));
+    CurvePolicy policy = curve_policy(step, same_input, direct, protected_frame, scene);
+    commit_curve_history(frame, endpoints, policy.action, reset);
+    return policy;
 }
 
 float apply_exposure_to_pq(float value, float scale) {
@@ -3010,9 +3015,15 @@ float luminance_to_tone(float nits) {
     return I_to_J(iz_eotf_inv(nits));
 }
 
-void publish_curve_input_range(ExposedPQRange endpoints) {
-    input_max_tone = max(luminance_to_tone(pq_eotf(endpoints.peak_rgb)), output_max_tone);
-    input_min_tone = min(luminance_to_tone(pq_eotf(endpoints.black)), output_min_tone);
+struct ToneRange {
+    float black;
+    float white;
+};
+
+ToneRange curve_input_range(ExposedPQRange endpoints, ToneRange display) {
+    float black = luminance_to_tone(pq_eotf(endpoints.black));
+    float peak = luminance_to_tone(pq_eotf(endpoints.peak_rgb));
+    return ToneRange(min(black, display.black), max(peak, display.white));
 }
 
 struct ExposureTarget {
@@ -3042,9 +3053,12 @@ ExposureDecision update_exposure_history(
 ) {
     ExposureHistory previous = read_exposure_history();
     bool direct = target.mode != EXPOSURE_AUTO_MEASURED;
-    float ev = finite_float(target.ev) ? clamp(target.ev, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
+    float ev = finite_float(target.ev)
+        ? clamp(target.ev, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
     ExposurePolicy policy = exposure_policy(frame, previous, ev, direct, reset, scene.hard_cut);
-    ExposureFilterStep filtered = stabilize_auto_exposure(previous, policy, ev, scene.response_weight);
+    ExposureFilterStep filtered = stabilize_auto_exposure(
+        previous, policy, ev, scene.response_weight
+    );
     ExposureProtection protection = finite_float(target.ev)
         ? protect_auto_exposure(previous, policy.action, ev, scene)
         : ExposureProtection(false, 0u);
@@ -3134,20 +3148,24 @@ float reverse_tone_ceiling(float white) {
     return white + hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
 }
 
-void publish_output_lightness_range() {
-    output_max_tone = luminance_to_tone(reference_white);
-    output_min_tone = contrast_ratio > 0.0
+ToneRange display_tone_range() {
+    float black = contrast_ratio > 0.0
         ? luminance_to_tone(reference_white / contrast_ratio)
         : 0.0;
-    reverse_max_tone = reverse_tone_ceiling(output_max_tone);
+    return ToneRange(black, luminance_to_tone(reference_white));
 }
 
 void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
+    ToneRange display = display_tone_range();
+    ToneRange source = curve_input_range(exposure.endpoints, display);
     exposure_scale = exposure.scale;
     curve_temporal_action = curve.action;
     curve_temporal_alpha = curve.alpha;
-    publish_output_lightness_range();
-    publish_curve_input_range(exposure.endpoints);
+    output_min_tone = display.black;
+    output_max_tone = display.white;
+    reverse_max_tone = reverse_tone_ceiling(display.white);
+    input_min_tone = source.black;
+    input_max_tone = source.white;
 }
 
 void update_metering_metadata() {
@@ -3449,22 +3467,68 @@ vec3 tone_color_to_relative_rgb(vec3 tone_color) {
     return xyz_to_rgb(xyz) / max(reference_white, 1e-6);
 }
 
-float f_slope(float x0, float y0, float x1, float y1) {
-    float num = (y1 - y0);
-    float den = (x1 - x0);
-    return abs(den) < 1e-6 ? 1.0 : num / den;
+const float CURVE_MIDPOINT = 0.5;
+
+// Keep the contrast law and the nominal shoulder entrance identical in
+// curve construction, chroma compensation and highlight recovery.
+float curve_contrast_gain(float weight) {
+    return exp2(contrast_bias * weight);
 }
 
-float f_intercept(float slope, float x0, float y0) {
-    return y0 - slope * x0;
+float curve_middle_slope() {
+    return curve_contrast_gain(1.0);
 }
 
-float f_linear(float x, float slope, float intercept) {
-    return slope * x + intercept;
+float curve_highlight_knee(float white) {
+    return mix(CURVE_MIDPOINT * white, white, highlight_weight);
 }
 
-float f_contrast_slope(float c) {
-    return exp2(c);
+// Points store (input tone, output tone). The nominal knee used for
+// detail recovery can move along the middle line during construction.
+struct ToneCurve {
+    vec2 black;
+    vec2 toe;
+    vec2 shoulder;
+    vec2 white;
+    float slope;
+    float intercept;
+    float toe_overshoot;
+    float shoulder_overshoot;
+};
+
+ToneCurve build_tone_curve(vec2 black, vec2 white) {
+    float midgray = CURVE_MIDPOINT * white.y;
+    float slope = curve_middle_slope();
+    vec2 toe, shoulder;
+    toe.x = mix(midgray, black.y, shadow_weight);
+    shoulder.x = curve_highlight_knee(white.y);
+
+    // Pivot around mid-gray. Move each junction along the same line
+    // if the requested contrast would put it outside the display range.
+    toe.y = midgray + slope * (toe.x - midgray);
+    if (toe.y < black.y) {
+        toe.y = black.y;
+        toe.x = midgray + (toe.y - midgray) / slope;
+    }
+    shoulder.y = midgray + slope * (shoulder.x - midgray);
+    if (shoulder.y > white.y) {
+        shoulder.y = white.y;
+        shoulder.x = midgray + (shoulder.y - midgray) / slope;
+    }
+
+    // Preserve the requested slope even when both junctions reach mid-gray.
+    float intercept = toe.y - slope * toe.x;
+    return ToneCurve(black, toe, shoulder, white, slope, intercept,
+                     shadow_overshoot, highlight_overshoot);
+}
+
+float secant_slope(vec2 start, vec2 end) {
+    float span = end.x - start.x;
+    return abs(span) < 1e-6 ? 1.0 : (end.y - start.y) / span;
+}
+
+float evaluate_linear(ToneCurve curve, float x) {
+    return curve.slope * x + curve.intercept;
 }
 
 // Generalized rational toe/shoulder inspired by:
@@ -3524,84 +3588,28 @@ float f_shoulder_rational(
     return y0 + dy * mapped;
 }
 
-float evaluate_tone_curve(float x) {
-    float iw = input_max_tone;
-    float ib = input_min_tone;
-    float ow = output_max_tone;
-    float ob = output_min_tone;
-    float midgray   = 0.5 * ow;
-    float shadow    = mix(midgray, ob, shadow_weight);
-    float highlight = mix(midgray, ow, highlight_weight);
-    float target_slope = f_contrast_slope(contrast_bias);
+// Clip collapsed output spans. Bend only when the secant is shallower
+// than the middle segment, so both joins retain the requested slope.
+float evaluate_toe(ToneCurve curve, float x) {
+    vec2 a = curve.black;
+    vec2 b = curve.toe;
+    if (b.y <= a.y) return a.y;
+    if (secant_slope(a, b) >= curve.slope) return evaluate_linear(curve, x);
+    return f_toe_rational(x, curve.slope, a.x, a.y, b.x, b.y, curve.toe_overshoot);
+}
 
-    float x0 = ib;
-    float y0 = ob;
-    float x1 = shadow;
-    float y1 = shadow;
-    float x2 = highlight;
-    float y2 = highlight;
-    float x3 = iw;
-    float y3 = ow;
+float evaluate_shoulder(ToneCurve curve, float x) {
+    vec2 a = curve.shoulder;
+    vec2 b = curve.white;
+    if (a.y >= b.y) return b.y;
+    if (secant_slope(a, b) >= curve.slope) return evaluate_linear(curve, x);
+    return f_shoulder_rational(x, curve.slope, a.x, a.y, b.x, b.y, curve.shoulder_overshoot);
+}
 
-    // Pivot the middle segment around mid-gray. Move junctions along
-    // the same line when their output values cross an endpoint.
-    y1 = midgray + target_slope * (x1 - midgray);
-    if (y1 < y0) {
-        y1 = y0;
-        x1 = midgray + (y1 - midgray) / target_slope;
-    }
-    y2 = midgray + target_slope * (x2 - midgray);
-    if (y2 > y3) {
-        y2 = y3;
-        x2 = midgray + (y2 - midgray) / target_slope;
-    }
-
-    // Preserve the requested slope even when both junctions reach mid-gray.
-    float slope = target_slope;
-    float intercept = f_intercept(slope, x1, y1);
-
-    if (x >= x1 && x <= x2) {
-        return f_linear(x, slope, intercept);
-    }
-
-    // Clip collapsed output spans. Use a curved segment only when its
-    // endpoint slope is below the middle-segment slope.
-    if (x < x1) {
-        // Flat clip at the black endpoint; the steep segment begins at x_1.
-        if (y1 <= y0) {
-            return y0;
-        }
-
-        float slope_toe = f_slope(x0, y0, x1, y1);
-        if (slope_toe >= slope) {
-            return f_linear(x, slope, intercept);
-        }
-
-        return f_toe_rational(
-            x, slope,
-            x0, y0, x1, y1,
-            shadow_overshoot
-        );
-    }
-
-    if (x > x2) {
-        if (y2 >= y3) {
-            return y3;
-        }
-
-        float slope_shoulder = f_slope(x2, y2, x3, y3);
-        if (slope_shoulder >= slope) {
-            return f_linear(x, slope, intercept);
-        }
-
-        return f_shoulder_rational(
-            x, slope,
-            x2, y2, x3, y3,
-            highlight_overshoot
-        );
-    }
-
-    return x;
+float evaluate_tone_curve(ToneCurve curve, float x) {
+    if (x < curve.toe.x) return evaluate_toe(curve, x);
+    if (x > curve.shoulder.x) return evaluate_shoulder(curve, x);
+    return evaluate_linear(curve, x);
 }
 
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
@@ -3711,37 +3719,42 @@ const uint HISTORY_UPDATE = 2u;
 const uint HISTORY_BYPASS = 3u;
 const uint HISTORY_DIRECT = 4u;
 
-float stabilize_curve_value(int index, float target) {
-    if (curve_temporal_action == HISTORY_BYPASS || curve_temporal_action == HISTORY_DIRECT) {
-        return finite_float(target) ? target : 0.0;
-    }
-    bool history_valid = curve_temporal_action != HISTORY_RESET &&
-                         finite_float(curve_temporal_values[index]);
-    if (!history_valid) {
-        float initial = finite_float(target) ? target : 0.0;
-        curve_temporal_values[index] = initial;
-        return initial;
-    }
-    if (curve_temporal_action == HISTORY_HOLD || !finite_float(target)) {
-        return curve_temporal_values[index];
-    }
-    // HISTORY_UPDATE is the only operation that advances valid history.
+struct CurveSample {
+    float value;
+    bool store_history;
+};
 
-    float value = mix(
-        curve_temporal_values[index],
-        target,
-        curve_temporal_alpha
-    );
-    // Fall back to the target if interpolation produces a non-finite value.
-    value = finite_float(value) ? value : target;
-    curve_temporal_values[index] = value;
-    return value;
+CurveSample stabilize_curve_value(uint action, float alpha, float previous, float target) {
+    float initial = finite_float(target) ? target : 0.0;
+    if (action == HISTORY_BYPASS || action == HISTORY_DIRECT) {
+        return CurveSample(initial, false);
+    }
+    if (action == HISTORY_RESET || !finite_float(previous)) {
+        return CurveSample(initial, true);
+    }
+    if (action == HISTORY_HOLD || !finite_float(target)) {
+        return CurveSample(previous, false);
+    }
+    float value = mix(previous, target, alpha);
+    return CurveSample(finite_float(value) ? value : target, true);
+}
+
+void publish_curve_sample(int index, CurveSample result) {
+    if (result.store_history) curve_temporal_values[index] = result.value;
+    curve_display_values[index] = result.value;
 }
 
 void generate_curve_lut(int index) {
     float coordinate = float(index) / float(CURVE_SIZE - 1);
-    // Protected frames display the target while preserving the previous history.
-    curve_display_values[index] = stabilize_curve_value(index, evaluate_tone_curve(coordinate));
+    ToneCurve curve = build_tone_curve(
+        vec2(input_min_tone, output_min_tone), vec2(input_max_tone, output_max_tone)
+    );
+    float target = evaluate_tone_curve(curve, coordinate);
+    uint action = curve_temporal_action;
+    bool reuse = action == HISTORY_HOLD || action == HISTORY_UPDATE;
+    float previous = reuse ? curve_temporal_values[index] : 0.0;
+    CurveSample result = stabilize_curve_value(action, curve_temporal_alpha, previous, target);
+    publish_curve_sample(index, result);
 }
 
 void generate_lut_atlas_texel(ivec2 atlas_position) {
@@ -4571,10 +4584,24 @@ float guide_lightness(ivec2 pixel) {
     return HIGHLIGHT_LIGHTNESS_mul * texelFetch(HIGHLIGHT_LIGHTNESS_raw, pixel, 0).x;
 }
 
+const float CURVE_MIDPOINT = 0.5;
 const int DETAIL_RADIUS = 9;
 const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
+
+float detail_range_width(float tone) {
+    return max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+}
+
 shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
+
+// At the earliest knee the joint upsampler reaches furthest into shadows.
+// Leave room for half-float rounding and keep at least half the midpoint.
+float detail_guide_cutoff() {
+    float earliest = CURVE_MIDPOINT * output_max_tone;
+    float lower = earliest - detail_range_width(earliest);
+    return min(0.5 * earliest, lower - 0.001 * output_max_tone);
+}
 
 // Accumulate curvature from opposite sides. A straight ramp cancels, a
 // flat-sided step has zero support, and a broad peak has support on both
@@ -4608,15 +4635,11 @@ void hook() {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + DETAIL_RADIUS;
     int i = local.y * DETAIL_TILE + local.x;
     float tone = guide_tile[i];
-    // The earliest recovery knee is 0.5 of output white. At that knee
-    // sample_highlight_band reaches down to 0.5 - 0.12 * 1.5 = 0.32 of
-    // white. Its lower bound rises with tone, so 0.25 leaves room for
-    // half-float rounding of the guide.
-    if (tone < 0.25 * output_max_tone) {
+    if (tone < detail_guide_cutoff()) {
         imageStore(out_image, p, vec4(tone, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+    float inv_range = 1.0 / detail_range_width(tone);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4842,6 +4865,22 @@ vec3 sample_reverse_lut(vec3 tone_color) {
     return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
 }
 
+const float CURVE_MIDPOINT = 0.5;
+
+// Keep the contrast law and the nominal shoulder entrance identical in
+// curve construction, chroma compensation and highlight recovery.
+float curve_contrast_gain(float weight) {
+    return exp2(contrast_bias * weight);
+}
+
+float curve_middle_slope() {
+    return curve_contrast_gain(1.0);
+}
+
+float curve_highlight_knee(float white) {
+    return mix(CURVE_MIDPOINT * white, white, highlight_weight);
+}
+
 float sample_tone_curve_lut(float x) {
     const int last = CURVE_SIZE - 1;
     float position = sanitize_bounded(x, 0.0, 1.0) * float(last);
@@ -4851,7 +4890,7 @@ float sample_tone_curve_lut(float x) {
     return lower + fract(position) * (upper - lower);
 }
 
-float sample_tone_curve_slope(float x) {
+float curve_local_slope(float x) {
     float position = sanitize_bounded(x, 0.0, 1.0) *
                      float(CURVE_SIZE - 1);
     int lower_index = min(int(floor(position)), CURVE_SIZE - 2);
@@ -4903,18 +4942,12 @@ float chroma_correction_attenuation(float x, float rate, float threshold) {
     return pow(smooth_ratio, 1.0 + rate);
 }
 
-float chroma_correction_contrast(float bias, float lightness) {
-    if (bias == 0.0) {
-        return 1.0;
-    }
-
-    // Keep the full middle-segment gain; relax toward unity as toe/shoulder
-    // compression flattens the curve. This weights the contrast adjustment,
-    // not the chroma itself, so a flat segment does not force extra fading.
-    float middle_slope = exp2(bias);
-    float local_slope = sample_tone_curve_slope(lightness);
-    float weight = smoothstep(0.0, 1.0, local_slope / middle_slope);
-    return exp2(bias * weight);
+// Relax towards unity as toe/shoulder compression flattens the curve.
+// A flat segment leaves chroma unchanged by the contrast adjustment.
+float curve_chroma_gain(float tone) {
+    if (contrast_bias == 0.0) return 1.0;
+    float weight = smoothstep(0.0, 1.0, curve_local_slope(tone) / curve_middle_slope());
+    return curve_contrast_gain(weight);
 }
 
 bool chroma_correction_is_valid(vec2 chroma, float lightness, vec3 rgb) {
@@ -4947,7 +4980,7 @@ float sample_chroma_boundary(vec2 chroma, float lightness) {
     return max(ratio, 0.0) * safe_chroma_unit(lightness);
 }
 
-vec2 chroma_correction_gamut(vec2 chroma, float lightness) {
+vec2 constrain_chroma(vec2 chroma, float lightness) {
     if (chroma_unit(lightness) <= 0.0) {
         return vec2(0.0);
     }
@@ -5006,26 +5039,29 @@ vec3 recover_gamut_rgb(vec3 tone_color, vec3 rgb) {
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
 // [A Colour Appearance Model based on Jzazbz Colour Space](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
 // [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
-vec2 chroma_correction(vec2 chroma, float input_tone, float mapped_tone) {
+vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float contrast_gain) {
     float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
     float ratio_safe = max(ratio_scaled, 0.0);
-    float contrast_gain = chroma_correction_contrast(contrast_bias, input_tone);
     float attenuation = chroma_correction_attenuation(
         ratio_safe,
         chroma_correction_rate,
         chroma_correction_threshold
     );
-    return chroma_correction_gamut(chroma * contrast_gain * attenuation, mapped_tone);
+    return chroma * contrast_gain * attenuation;
 }
 
 float highlight_detail_weight(float tone) {
-    float knee = mix(0.5 * output_max_tone, output_max_tone, highlight_weight);
+    float knee = curve_highlight_knee(output_max_tone);
     float shoulder = smoothstep(knee, knee + max(0.15 * output_max_tone, 1e-5), tone);
     return detail_recovery * shoulder;
 }
 
 const float DETAIL_RANGE_SCALE = 0.12;
+
+float detail_range_width(float tone) {
+    return max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+}
 
 float sample_highlight_band(float tone) {
     // Joint bilinear upsampling. A thin feature without a matching guide
@@ -5039,7 +5075,7 @@ float sample_highlight_band(float tone) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - tone) / max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+    vec4 distance = (guide - tone) / detail_range_width(tone);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
@@ -5055,7 +5091,7 @@ float recover_highlight_lightness(float tone, float mapped, float weight) {
     // Compare actual secants on the displayed curve in tone units. Respect a
     // deliberately softened midtone slope and fade out sub-texture variation.
     float mapped_band = sign(detail) * (mapped - mapped_base);
-    float target = abs(detail) * min(exp2(contrast_bias), 1.0);
+    float target = abs(detail) * min(curve_middle_slope(), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
     float signal = smoothstep(detail_floor, 3.0 * detail_floor, abs(detail));
     float amount = weight * signal * lost;
@@ -5073,8 +5109,10 @@ vec3 tone_mapping(vec3 tone_color) {
             mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight);
         }
     }
-    vec2 mapped_chroma = chroma_correction(tone_color.yz, tone_color.x, mapped_tone);
-    return vec3(mapped_tone, mapped_chroma);
+    vec2 desired_chroma = correct_chroma(
+        tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
+    );
+    return vec3(mapped_tone, constrain_chroma(desired_chroma, mapped_tone));
 }
 
 vec4 hook() {
