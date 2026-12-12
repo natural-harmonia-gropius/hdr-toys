@@ -729,12 +729,14 @@ struct TemporalStep {
 TemporalStep evaluate_temporal_step(
     FrameContext frame, bool valid, float previous, float max_gap, float epsilon
 ) {
-    if (!frame.valid_pts) return TemporalStep(0.0, TIME_INVALID);
-    if (!valid || isnan(previous) || isinf(previous)) return TemporalStep(0.0, TIME_INITIAL);
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    if (abs(dt) <= epsilon) return TemporalStep(0.0, TIME_REPEAT);
-    if (dt < 0.0) return TemporalStep(dt, TIME_REVERSE);
-    return TemporalStep(dt, dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
 void update_active_region(FrameContext frame, uvec2 size, uvec4 candidate, uint role) {
@@ -1738,16 +1740,18 @@ struct TemporalStep {
 TemporalStep evaluate_temporal_step(
     FrameContext frame, bool valid, float previous, float max_gap, float epsilon
 ) {
-    if (!frame.valid_pts) return TemporalStep(0.0, TIME_INVALID);
-    if (!valid || isnan(previous) || isinf(previous)) return TemporalStep(0.0, TIME_INITIAL);
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    if (abs(dt) <= epsilon) return TemporalStep(0.0, TIME_REPEAT);
-    if (dt < 0.0) return TemporalStep(dt, TIME_REVERSE);
-    return TemporalStep(dt, dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
 bool dsm_finite(float x) {
-    return !isnan(x) && !isinf(x);
+    return !any(bvec2(isnan(x), isinf(x)));
 }
 
 float dsm_log_add_exp(float a, float b) {
@@ -1766,20 +1770,25 @@ void dsm_clear_response(FrameContext frame) {
     scene_observation_pts = floatBitsToUint(frame.pts);
 }
 
+// Evaluate independent checks together. Short-circuit chains expand into
+// nested branches and repeated buffer loads in the D3D11 translation.
+bool dsm_valid_pq(float value) {
+    return all(bvec3(dsm_finite(value), value >= 0.0, value <= 1.0));
+}
+
 vec4 dsm_observation() {
     // Recover the 10-bit histogram bins from their 12-bit PQ centers.
     uint p50 = metered_median_i >> 2u;
     uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
-    bool matrix_valid = metered_scene_matrix > 0u &&
-                        metered_matrix_blend > 0.0 &&
-                        dsm_finite(metered_matrix_average) &&
-                        metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
+    float matrix = metered_matrix_average;
+    bool matrix_valid = all(bvec3(metered_scene_matrix > 0u, metered_matrix_blend > 0.0,
+                                  dsm_valid_pq(matrix)));
     vec4 observation = (vec4(
         metered_histogram_average,
         (float(p50) + 0.5) / 1024.0,
         (float(p80) + 0.5) / 1024.0,
-        matrix_valid ? metered_matrix_average : 0.5
+        matrix_valid ? matrix : 0.5
     ) - 0.5) * 10.0;
     // Impute a missing matrix average with the histogram average plus a
     // calibrated offset in scaled feature units. The rotation mixes all four
@@ -1800,28 +1809,27 @@ bool dsm_updating() {
 }
 
 bool dsm_observation_available() {
-    return metered_histogram_count > 0u && dsm_finite(metered_histogram_average) &&
-           metered_histogram_average >= 0.0 && metered_histogram_average <= 1.0;
+    return all(bvec2(metered_histogram_count > 0u, dsm_valid_pq(metered_histogram_average)));
 }
 
 // A different active region, matrix source or spatial filter starts a new model.
 bool dsm_model_matches() {
-    return metered_region_changed == 0u && dsm_matrix_observed == metered_scene_matrix &&
-           dsm_spatial_level == uint(spatial_stable_level);
+    return all(bvec3(metered_region_changed == 0u, dsm_matrix_observed == metered_scene_matrix,
+                     dsm_spatial_level == uint(spatial_stable_level)));
 }
 
 bool dsm_posterior_valid() {
-    return dsm_count > 0u && dsm_count <= DSM_CAPACITY && dsm_bank <= 1u &&
-           dsm_finite(dsm_accepted_age) && dsm_accepted_age >= 0.0;
+    uint count = dsm_count;
+    float age = dsm_accepted_age;
+    bool valid_age = all(bvec2(dsm_finite(age), age >= 0.0));
+    return all(bvec4(count > 0u, count <= DSM_CAPACITY, dsm_bank <= 1u, valid_age));
 }
 
 uint dsm_history_action(TemporalStep step, bool same_observation, bool posterior_valid) {
     // Replacing a paused clip can reuse both its PTS and the storage buffers.
-    if (step.event == TIME_REPEAT && same_observation) return HISTORY_HOLD;
-    if (step.event != TIME_ADVANCE || !dsm_finite(step.elapsed) || !posterior_valid) {
-        return HISTORY_RESET;
-    }
-    return HISTORY_UPDATE;
+    bool redraw = step.event == TIME_REPEAT && same_observation;
+    bool advance = all(bvec3(step.event == TIME_ADVANCE, posterior_valid, dsm_finite(step.elapsed)));
+    return redraw ? HISTORY_HOLD : (advance ? HISTORY_UPDATE : HISTORY_RESET);
 }
 
 struct DsmUpdate {
@@ -1923,6 +1931,8 @@ void dsm_prepare_new_hypothesis() {
 
     // Thread zero seeds the extra candidate so every lane can score an old hypothesis.
     if (dsm_operation == HISTORY_UPDATE) {
+        dsm_next_count = min(dsm_old_count + 1u, DSM_CAPACITY);
+        dsm_selected[0] = dsm_old_count;
         float log_predictive = dsm_log_add_exp(prior_normal, dsm_log_outlier);
         dsm_logits[dsm_old_count] = dsm_log_hazard + log_predictive;
         dsm_ages[dsm_old_count] = 0.0;
@@ -1930,37 +1940,30 @@ void dsm_prepare_new_hypothesis() {
 }
 
 void dsm_candidate(uint index) {
-    if (index >= dsm_old_count) {
-        return;
-    }
     uint slot = dsm_read_bank * DSM_CAPACITY + index;
     vec4 prec = dsm_precision[slot];
     vec4 information = dsm_information[slot];
-    bool valid = dsm_finite(dsm_weights[slot]) &&
-                 dsm_finite(dsm_age[slot]) && dsm_age[slot] >= 0.0 &&
-                 all(greaterThan(prec, vec4(0.0))) && !any(isinf(prec)) &&
-                 !any(isnan(information)) && !any(isinf(information));
+    float weight = dsm_weights[slot];
+    float age = dsm_age[slot];
+    bool valid_state = all(bvec3(dsm_finite(weight), dsm_finite(age), age >= 0.0));
+    bool valid_model = all(bvec4(all(greaterThan(prec, vec4(0.0))), !any(isinf(prec)),
+                                 !any(isnan(information)), !any(isinf(information))));
+    bool valid = valid_state && valid_model;
     if (!valid) {
         atomicOr(dsm_bad_history, 1u);
         return;
     }
-    dsm_logits[index] = dsm_weights[slot] - dsm_dt / DSM_SHOT_SECONDS +
-                        dsm_predictive(prec, information);
+    float logit = weight - dsm_dt / DSM_SHOT_SECONDS + dsm_predictive(prec, information);
     // Ages avoid subtracting two large absolute timestamps for short runs.
-    dsm_ages[index] = dsm_age[slot] + dsm_dt;
-    if (!dsm_finite(dsm_logits[index]) || !dsm_finite(dsm_ages[index])) {
+    float next_age = age + dsm_dt;
+    dsm_logits[index] = logit;
+    dsm_ages[index] = next_age;
+    if (!all(bvec2(dsm_finite(logit), dsm_finite(next_age)))) {
         atomicOr(dsm_bad_history, 1u);
     }
 }
 
 void dsm_rank(uint index) {
-    if (index == 0u) {
-        dsm_next_count = min(dsm_old_count + 1u, DSM_CAPACITY);
-        dsm_selected[0] = dsm_old_count;
-    }
-    if (index >= dsm_old_count) {
-        return;
-    }
     // Each old hypothesis owns one unique rank; ties retain index order.
     // Slot zero always retains the new hypothesis, regardless of its weight.
     float score = dsm_logits[index];
@@ -2066,10 +2069,6 @@ DsmPosterior dsm_finalize_posterior() {
 }
 
 void dsm_write(uint index) {
-    uint count = dsm_next_count;
-    if (index >= count) {
-        return;
-    }
     uint selected = dsm_operation == HISTORY_RESET ? 0u : dsm_selected[index];
     bool prior = dsm_operation == HISTORY_RESET || selected == dsm_old_count;
     uint source = dsm_read_bank * DSM_CAPACITY + selected;
@@ -2116,20 +2115,17 @@ void hook() {
         }
     }
     barrier();
-    if (!dsm_updating()) {
-        return;
-    }
-    if (dsm_operation == HISTORY_UPDATE) {
-        dsm_candidate(tid);
-    }
+    if (!dsm_updating()) return;
+
+    // A reset has zero old hypotheses. Keep the barriers uniform while
+    // restricting each stage to the lanes that own an input or output.
+    bool candidate = tid < dsm_old_count;
+    if (candidate) dsm_candidate(tid);
     barrier();
-    if (dsm_operation == HISTORY_UPDATE && dsm_bad_history == 0u) {
-        dsm_rank(tid);
-    }
+    bool retain = dsm_operation == HISTORY_UPDATE && dsm_bad_history == 0u;
+    if (retain && candidate) dsm_rank(tid);
     barrier();
-    if (dsm_operation == HISTORY_UPDATE && dsm_bad_history == 0u) {
-        dsm_mass_terms(tid);
-    }
+    if (retain) dsm_mass_terms(tid);
     barrier();
     DsmResponse response = DsmResponse(0.0, 0.0, 0.0, 0.0, 0.0);
     float accepted_age = 0.0;
@@ -2148,7 +2144,7 @@ void hook() {
         }
     }
     barrier();
-    dsm_write(tid);
+    if (tid < dsm_next_count) dsm_write(tid);
     memoryBarrierBuffer();
     barrier();
     if (tid == 0u) {
@@ -2379,25 +2375,28 @@ ResolvedMetering normalize_metering_metrics(MeteringRange range, MeteringAverage
 // [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
 Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
     float pq = sanitize_metadata_pq(max_pq_y);
-    if (pq > 0.0) return Metric(pq, SOURCE_PQ_Y);
-    if (has_scene_peak) {
-        return Metric(metadata_nits_to_pq(rgb_to_luminance(scene_rgb)), SOURCE_SCENE_RGB);
-    }
     float cll = sanitize_metadata_nits(max_cll);
-    if (cll > 0.0) return Metric(metadata_nits_to_pq(cll), SOURCE_MAX_CLL);
     float white = sanitize_metadata_nits(max_luma);
-    if (white > 0.0) return Metric(metadata_nits_to_pq(white), SOURCE_MASTERING);
-    return Metric(pq_eotf_inv(1000.0), SOURCE_DEFAULT);
+    Metric peak = Metric(pq_eotf_inv(1000.0), SOURCE_DEFAULT);
+    if (pq > 0.0) {
+        peak = Metric(pq, SOURCE_PQ_Y);
+    } else if (has_scene_peak) {
+        peak = Metric(metadata_nits_to_pq(rgb_to_luminance(scene_rgb)), SOURCE_SCENE_RGB);
+    } else if (cll > 0.0) {
+        peak = Metric(metadata_nits_to_pq(cll), SOURCE_MAX_CLL);
+    } else if (white > 0.0) {
+        peak = Metric(metadata_nits_to_pq(white), SOURCE_MASTERING);
+    }
+    return peak;
 }
 
 Metric metadata_average() {
     float pq = sanitize_metadata_pq(avg_pq_y);
-    if (pq > 0.0) return Metric(pq, SOURCE_PQ_Y);
     float average = sanitize_metadata_nits(scene_avg);
-    if (average > 0.0) return Metric(metadata_nits_to_pq(average), SOURCE_SCENE_AVG);
     // MaxFALL is the highest frame average across the title and can darken
     // dimmer scenes if used as an exposure anchor.
-    return Metric(0.0, SOURCE_NONE);
+    return Metric(pq > 0.0 ? pq : metadata_nits_to_pq(average),
+                  pq > 0.0 ? SOURCE_PQ_Y : average > 0.0 ? SOURCE_SCENE_AVG : SOURCE_NONE);
 }
 
 // Decode each part of the observation only if it contributes to output.
@@ -2611,12 +2610,10 @@ const uint EXPOSURE_AUTO_METADATA = 2u;
 const uint EXPOSURE_AUTO_MEASURED = 3u;
 
 uint exposure_mode(Metric mean) {
-    if (exposure_value != 0.0) return EXPOSURE_MANUAL;
-    if (!(mean.value > 0.0 && auto_exposure_anchor > 0.0)) {
-        return EXPOSURE_OFF;
-    }
-    return mean.source == SOURCE_MEASURED
+    uint automatic = mean.source == SOURCE_MEASURED
         ? EXPOSURE_AUTO_MEASURED : EXPOSURE_AUTO_METADATA;
+    bool enabled = mean.value > 0.0 && auto_exposure_anchor > 0.0;
+    return exposure_value != 0.0 ? EXPOSURE_MANUAL : (enabled ? automatic : EXPOSURE_OFF);
 }
 
 // All passes classify the same media clock against their own history.
@@ -2645,12 +2642,14 @@ struct TemporalStep {
 TemporalStep evaluate_temporal_step(
     FrameContext frame, bool valid, float previous, float max_gap, float epsilon
 ) {
-    if (!frame.valid_pts) return TemporalStep(0.0, TIME_INVALID);
-    if (!valid || isnan(previous) || isinf(previous)) return TemporalStep(0.0, TIME_INITIAL);
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    if (abs(dt) <= epsilon) return TemporalStep(0.0, TIME_REPEAT);
-    if (dt < 0.0) return TemporalStep(dt, TIME_REVERSE);
-    return TemporalStep(dt, dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
 // Only a measured observation at the current PTS can affect the output.
@@ -2715,8 +2714,8 @@ ObservationAvailability read_observation_availability() {
 }
 
 OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured) {
-    bool current = measured && temporal_stable_scene_change > 0u &&
-                   scene_observation_valid > 0u && frame.valid_pts &&
+    bool current = all(bvec4(measured, temporal_stable_scene_change > 0u,
+                             scene_observation_valid > 0u, frame.valid_pts)) &&
                    abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <=
                        EXPOSURE_PTS_EPSILON;
     if (!current) {
@@ -2744,12 +2743,14 @@ const uint HISTORY_DIRECT = 4u;
 uint output_history_action(
     TemporalStep step, bool same_input, bool direct, bool bypass, bool hard_cut
 ) {
-    if (direct || step.event == TIME_INVALID) return HISTORY_DIRECT;
-    if (bypass) return HISTORY_BYPASS;
-    if (temporal_stable_duration <= 0.0) return HISTORY_RESET;
-    if (step.event == TIME_REPEAT) return same_input ? HISTORY_HOLD : HISTORY_RESET;
-    if (step.event != TIME_ADVANCE || hard_cut) return HISTORY_RESET;
-    return HISTORY_UPDATE;
+    bool redraw = step.event == TIME_REPEAT && same_input;
+    bool advance = step.event == TIME_ADVANCE && !hard_cut;
+    uint action = redraw ? HISTORY_HOLD : (advance ? HISTORY_UPDATE : HISTORY_RESET);
+    // Direct input takes precedence over bypass and disabled smoothing.
+    if (temporal_stable_duration <= 0.0) action = HISTORY_RESET;
+    if (bypass) action = HISTORY_BYPASS;
+    if (direct || step.event == TIME_INVALID) action = HISTORY_DIRECT;
+    return action;
 }
 
 ExposureHistory read_exposure_history() {
@@ -2764,8 +2765,9 @@ ExposurePolicy exposure_policy(
     FrameContext frame, ExposureHistory previous, float target,
     bool direct, bool reset, OutputSceneResponse scene
 ) {
-    bool valid = !reset && previous.valid && finite_float(previous.ev) &&
-                 finite_float(previous.variance) && previous.variance > 0.0;
+    bool usable = all(bvec3(finite_float(previous.ev), finite_float(previous.variance),
+                            previous.variance > 0.0));
+    bool valid = !reset && previous.valid && usable;
     TemporalStep step = evaluate_temporal_step(
         frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
     );
@@ -3187,8 +3189,9 @@ ExposureResult finalize_exposure(
 }
 
 bool has_authored_curve_input(MeteringRange range, ExposureResult exposure) {
-    return exposure.mode == EXPOSURE_AUTO_METADATA ||
-           is_dynamic_source(range.maximum.source) || is_dynamic_source(range.max_rgb.source);
+    return any(bvec3(exposure.mode == EXPOSURE_AUTO_METADATA,
+                     is_dynamic_source(range.maximum.source),
+                     is_dynamic_source(range.max_rgb.source)));
 }
 
 // Publish only the selected input, participating branches and output.
