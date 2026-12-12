@@ -266,8 +266,7 @@
 //!VAR vec4 previous_shape_controls
 //!VAR vec4 previous_output_controls
 //!VAR float curve_temporal_alpha
-//!VAR uint curve_temporal_reset
-//!VAR uint curve_temporal_bypass
+//!VAR uint curve_temporal_action
 //!VAR uint curve_temporal_pts
 //!VAR uint curve_temporal_valid
 //!STORAGE
@@ -1989,7 +1988,7 @@ void hook() {
 // Metadata owns curve_temporal_pts/valid and publishes the policy for the LUT
 // pass. Reset replaces history, bypass displays the target while preserving
 // history, and the regular path blends history with the target using alpha.
-// A repeat PTS on the regular path uses alpha = 0 to hold valid samples.
+// Hold reuses the displayed history on a regular redraw at the same PTS.
 // The LUT pass owns both the history and the current-frame display samples.
 
 // Fixed histogram-branch policy: blend toward the content-white exposure
@@ -2490,9 +2489,9 @@ OutputSceneResponse read_output_scene_response(bool temporal_metering) {
 }
 
 ExposureDecision protect_auto_exposure(
-    ExposureFilterStep step, float target, bool automatic, OutputSceneResponse scene
+    ExposureFilterStep step, float target, OutputSceneResponse scene
 ) {
-    if (!automatic || !finite_float(target) || !finite_float(PTS)) {
+    if (!finite_float(target) || !finite_float(PTS)) {
         invalidate_exposure_protection();
         return ExposureDecision(step.filtered_ev, false);
     }
@@ -2600,7 +2599,7 @@ float update_exposure_wolf_gain(float delta_time, float time_scale, float residu
     return clamp(gain, 0.0, 1.0);
 }
 
-ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputSceneResponse scene) {
+ExposureFilterStep stabilize_auto_exposure(float target, OutputSceneResponse scene) {
     // Clamp EV to the declared range; use neutral EV for a non-finite target.
     target = finite_float(target) ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
     // Discard non-finite exposure history or timestamps.
@@ -2616,7 +2615,7 @@ ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputS
         return ExposureFilterStep(target, target, false, false);
     }
 
-    if (!automatic || temporal_stable_duration <= 0.0) {
+    if (temporal_stable_duration <= 0.0) {
         return reset_auto_exposure(target);
     }
 
@@ -2690,58 +2689,48 @@ void synchronize_output_controls() {
     previous_output_controls = output_controls;
 }
 
-void prepare_curve_temporal(bool direct, bool exposure_protected, OutputSceneResponse scene) {
-    curve_temporal_reset = 1u;
-    curve_temporal_bypass = 0u;
+// The LUT pass consumes this action once for all 1024 samples.
+const uint CURVE_RESET = 0u;
+const uint CURVE_HOLD = 1u;
+const uint CURVE_BLEND = 2u;
+const uint CURVE_BYPASS = 3u;
 
+struct CurvePolicy {
+    uint action;
+    float alpha;
+};
+
+CurvePolicy update_curve_history(bool direct, bool protected_frame, OutputSceneResponse scene) {
     if (direct || !finite_float(PTS)) {
-        // Dynamic metadata owns this frame. Never seed a later measured
-        // curve from it. Invalid timestamps also require a fresh baseline.
-        // Reset paths overwrite curve values without reading alpha.
+        // A later measured curve needs its own baseline.
         curve_temporal_valid = 0u;
-        return;
+        return CurvePolicy(CURVE_RESET, 1.0);
     }
-
-    if (temporal_stable_duration <= 0.0) {
+    if (protected_frame) {
+        // A flash must preserve both the LUT history and its timestamp.
+        return CurvePolicy(CURVE_BYPASS, 0.0);
+    }
+    if (temporal_stable_duration <= 0.0 || curve_temporal_valid == 0u) {
         record_curve_temporal_pts();
-        return;
-    }
-
-    if (exposure_protected) {
-        // Render the protected frame with its own curve. Keep both the old
-        // LUT history and its timestamp for a flash return or a confirmed cut.
-        curve_temporal_bypass = 1u;
-        curve_temporal_reset = 0u;
-        curve_temporal_alpha = 0.0;
-        return;
-    }
-
-    if (curve_temporal_valid == 0u) {
-        record_curve_temporal_pts();
-        return;
+        return CurvePolicy(CURVE_RESET, 1.0);
     }
 
     float delta_time = PTS - uintBitsToFloat(curve_temporal_pts);
     if (abs(delta_time) <= CURVE_TEMPORAL_PTS_EPSILON) {
-        curve_temporal_alpha = 0.0;
-        curve_temporal_reset = 0u;
-        return;
+        return CurvePolicy(CURVE_HOLD, 0.0);
     }
 
     record_curve_temporal_pts();
     if (!(delta_time >= 0.0 && delta_time <= temporal_stable_duration) ||
         scene.hard_cut) {
-        return;
+        return CurvePolicy(CURVE_RESET, 1.0);
     }
 
-    // Exposure is already filtered: shorten the second ramp during changes.
-    // One coefficient for the entire LUT preserves monotonicity when both
-    // the target and history curves are monotone.
+    // One coefficient preserves monotonicity across the entire LUT.
     float time_scale = output_temporal_time_scale(
         CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE, scene.response_weight
     );
-    curve_temporal_alpha = ramp_alpha(delta_time, time_scale);
-    curve_temporal_reset = 0u;
+    return CurvePolicy(CURVE_BLEND, ramp_alpha(delta_time, time_scale));
 }
 
 float apply_exposure_to_pq(float value, float scale) {
@@ -2775,52 +2764,67 @@ void publish_curve_input_range(ExposedPQRange endpoints) {
     );
 }
 
+struct ExposureTarget {
+    uint mode;
+    float ev;
+};
+
 struct ExposureResult {
     uint mode;
     float offset;
     float final_ev;
+    float scale;
     ExposedPQRange endpoints;
+    bool protected_frame;
     bool use_histogram;
     bool use_matrix;
 };
 
-ExposureResult resolve_exposure(ResolvedMetering metrics, OutputSceneResponse scene) {
+ExposureTarget calculate_exposure_target(ResolvedMetering metrics) {
     uint mode = exposure_mode(metrics);
-    bool measured_auto = mode == EXPOSURE_AUTO_MEASURED;
-    bool automatic = measured_auto || mode == EXPOSURE_AUTO_METADATA;
-    float target_ev = automatic ? calculate_auto_exposure(metrics) : exposure_value;
-    // Authored frame averages bypass both the exposure filter and flash
-    // protection. A dynamic peak also owns the curve when no average exists.
-    bool direct_ev = mode == EXPOSURE_AUTO_METADATA;
-    bool direct_curve = direct_ev || is_dynamic_source(metrics.maximum.source) ||
-                        is_dynamic_source(metrics.max_rgb.source);
-    ExposureDecision decision;
-    if (!measured_auto) {
-        // Neither manual nor missing exposure is a baseline for live metering.
+    bool automatic = mode == EXPOSURE_AUTO_MEASURED || mode == EXPOSURE_AUTO_METADATA;
+    return ExposureTarget(mode, automatic ? calculate_auto_exposure(metrics) : exposure_value);
+}
+
+ExposureDecision update_exposure_history(ExposureTarget target, OutputSceneResponse scene) {
+    // Only live exposure has filter history. Authored averages bypass
+    // smoothing and flash protection, even in mixed range/average mode.
+    if (target.mode != EXPOSURE_AUTO_MEASURED) {
         exposure_temporal_valid = 0u;
         invalidate_exposure_protection();
-        decision = ExposureDecision(finite_float(target_ev) ? target_ev : 0.0, false);
-    } else {
-        ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
-        decision = protect_auto_exposure(step, target_ev, automatic, scene);
+        return ExposureDecision(finite_float(target.ev) ? target.ev : 0.0, false);
     }
-    prepare_curve_temporal(direct_curve, decision.protected_frame, scene);
+    if (!scene.current) {
+        invalidate_exposure_protection();
+    }
+    ExposureFilterStep step = stabilize_auto_exposure(target.ev, scene);
+    return protect_auto_exposure(step, target.ev, scene);
+}
 
+ExposureResult finalize_exposure(
+    ResolvedMetering metrics, ExposureTarget target, ExposureDecision decision
+) {
     // Apply compensation after smoothing so it stays out of automatic history.
     float final_ev = clamp(
         decision.display_ev + exposure_value_offset,
         -EXPOSURE_EV_LIMIT,
         EXPOSURE_EV_LIMIT
     );
-    exposure_scale = exp2(final_ev);
+    float scale = exp2(final_ev);
     ExposedPQRange endpoints = expose_curve_endpoints(
-        metrics.minimum.value, metrics.max_rgb.value, exposure_scale
+        metrics.minimum.value, metrics.max_rgb.value, scale
     );
+    bool measured_auto = target.mode == EXPOSURE_AUTO_MEASURED;
     return ExposureResult(
-        mode, exposure_value_offset, final_ev, endpoints,
+        target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protected_frame,
         measured_auto && metrics.matrix_weight < 1.0,
         measured_auto && metrics.matrix_weight > 0.0
     );
+}
+
+bool has_authored_curve_input(ResolvedMetering metrics, ExposureResult exposure) {
+    return exposure.mode == EXPOSURE_AUTO_METADATA ||
+           is_dynamic_source(metrics.maximum.source) || is_dynamic_source(metrics.max_rgb.source);
 }
 
 const uint CH_SPACE = 32u;
@@ -2906,6 +2910,14 @@ void publish_output_lightness_range() {
         hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
 }
 
+void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
+    exposure_scale = exposure.scale;
+    curve_temporal_action = curve.action;
+    curve_temporal_alpha = curve.alpha;
+    publish_output_lightness_range();
+    publish_curve_input_range(exposure.endpoints);
+}
+
 void update_metering_metadata() {
     synchronize_output_controls();
     bool temporal = temporal_stable_duration > 0.0;
@@ -2915,15 +2927,16 @@ void update_metering_metadata() {
     bool measured = map_ready && region_for_output > 0u;
     invalidate_inactive_metering_history(map_ready, temporal);
     OutputSceneResponse scene = read_output_scene_response(temporal && measured);
-    if (!scene.current) {
-        // A source or policy change can redraw the same PTS. Release its latched decision.
-        invalidate_exposure_protection();
-    }
-    publish_output_lightness_range();
 
     ResolvedMetering metrics = resolve_metering_metrics(measured);
-    ExposureResult exposure = resolve_exposure(metrics, scene);
-    publish_curve_input_range(exposure.endpoints);
+    ExposureTarget target = calculate_exposure_target(metrics);
+    ExposureDecision decision = update_exposure_history(target, scene);
+    ExposureResult exposure = finalize_exposure(metrics, target, decision);
+    CurvePolicy curve = update_curve_history(
+        has_authored_curve_input(metrics, exposure), exposure.protected_frame, scene
+    );
+
+    publish_output_state(exposure, curve);
     if (preview_metering > 0u) {
         publish_preview_metrics(metrics, exposure);
     }
@@ -3364,7 +3377,7 @@ float evaluate_tone_curve(float x) {
 // The curve lives in the FP32 display buffer, independent of atlas precision.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
 // tone mapping, highlight lightness and vectorscope passes in sync.
-// Size the CURVE_TEMPORAL history and display buffers to the curve sample count.
+// Size the OUTPUT_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -3448,23 +3461,27 @@ bool finite_float(float value) {
     return !isnan(value) && !isinf(value);
 }
 
+// Match the actions published by the metadata pass.
+const uint CURVE_RESET = 0u;
+const uint CURVE_HOLD = 1u;
+const uint CURVE_BLEND = 2u;
+const uint CURVE_BYPASS = 3u;
+
 float stabilize_curve_value(int index, float target) {
-    if (curve_temporal_bypass > 0u) {
-        // Display the target while preserving history across a transient frame.
+    if (curve_temporal_action == CURVE_BYPASS) {
         return finite_float(target) ? target : 0.0;
     }
-    // Read history only when reset is inactive.
-    bool history_valid = curve_temporal_reset == 0u &&
+    bool history_valid = curve_temporal_action != CURVE_RESET &&
                          finite_float(curve_temporal_values[index]);
-    // On a non-finite target, hold valid history or use zero.
-    if (!finite_float(target)) {
-        target = history_valid ? curve_temporal_values[index] : 0.0;
+    if (!history_valid) {
+        float initial = finite_float(target) ? target : 0.0;
+        curve_temporal_values[index] = initial;
+        return initial;
     }
-
-    if (curve_temporal_reset > 0u || !history_valid) {
-        curve_temporal_values[index] = target;
-        return target;
+    if (curve_temporal_action == CURVE_HOLD || !finite_float(target)) {
+        return curve_temporal_values[index];
     }
+    // CURVE_BLEND is the only operation that advances valid history.
 
     float value = mix(
         curve_temporal_values[index],
