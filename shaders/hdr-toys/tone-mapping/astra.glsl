@@ -1980,6 +1980,11 @@ void hook() {
 //!COMPUTE 1 1
 //!DESC metering (metadata)
 
+// Frame output contract. HOOKED carries linear BT.2020 relative to reference
+// white. Apply exposure_scale once before the forward LUT or detail guide.
+// Curve anchors are neutral J. LUT lightness includes H-K compensation (Jhk).
+// The reverse LUT returns relative RGB for the downstream gamut mapper.
+
 // Exposure and curve history share OUTPUT_TEMPORAL to make room for
 // PREVIEW_DATA within the existing seven storage buffer bindings.
 // This unconditional pass only writes buffers. Its existing 1x1 target keeps
@@ -3371,6 +3376,8 @@ float evaluate_tone_curve(float x) {
 }
 
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
+// RGB coordinates encode absolute nits in PQ. LAB denotes (Jhk, a, b)
+// throughout the atlas. Reverse coordinates encode (Jhk, a/Jhk, b/Jhk).
 // The reverse LUT uses x = a_index + 65*b_index and rows 65..193 for Jhk.
 // Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
 // ratios. Row 194 dispatches 1024 curve samples at J = index / 1023.
@@ -3396,7 +3403,7 @@ const float AB_RATIO_SCALE = 0.25;
 const float A_RATIO_LIMIT = 2.5;
 const float B_RATIO_LIMIT = 3.0;
 
-vec3 lut_coordinates_to_RGB(vec3 coordinates) {
+vec3 lut_coordinates_to_relative_rgb(vec3 coordinates) {
     vec3 absolute_rgb = pq_eotf(coordinates);
     return absolute_rgb / max(reference_white, 1e-6);
 }
@@ -3447,8 +3454,8 @@ void store_atlas(ivec2 atlas_position, vec3 value) {
 
 void generate_RGB_to_LAB_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_RGB_lut_coordinates(atlas_position);
-    vec3 rgb = lut_coordinates_to_RGB(coordinates);
-    store_atlas(atlas_position, RGB_to_Jab(rgb));
+    vec3 relative_rgb = lut_coordinates_to_relative_rgb(coordinates);
+    store_atlas(atlas_position, RGB_to_Jab(relative_rgb));
 }
 
 void generate_LAB_to_RGB_lut(ivec2 atlas_position) {
@@ -3555,11 +3562,12 @@ float encode_signed_coordinate(float value, float limit) {
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
+ivec2 reverse_atlas_texel(ivec3 texel) {
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, LAB_TO_RGB_ROW + texel.x);
+}
+
 vec3 boundary_fetch_rgb(ivec3 texel) {
-    return texelFetch(LUTS_raw, ivec2(
-        texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE,
-        LAB_TO_RGB_ROW + texel.x
-    ), 0).rgb;
+    return texelFetch(LUTS_raw, reverse_atlas_texel(texel), 0).rgb;
 }
 
 vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
@@ -3726,9 +3734,9 @@ void hook() {
 // Sample the linear RGB input before exposure, convert with the forward
 // LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
 // a/b range fall in the edge bins.
-const int VECTORSCOPE_LUT_SIZE = 65;
-const int VECTORSCOPE_LUT_LAST = VECTORSCOPE_LUT_SIZE - 1;
-const int VECTORSCOPE_RGB_TO_LAB_ROW = 0;
+const int FORWARD_LUT_SIZE = 65;
+const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
+const int RGB_TO_LAB_ROW = 0;
 const uint VECTORSCOPE_SIZE = 96u;
 const float VECTORSCOPE_AB_RANGE = 0.36;
 const float VECTORSCOPE_COLOR_SCALE = 65535.0;
@@ -3764,40 +3772,31 @@ vec3 sanitize_bounded(vec3 value, float lower_bound, float upper_bound) {
     );
 }
 
-vec3 sanitize_vectorscope_rgb(
-    vec3 rgb,
-    out vec3 positive_rgb
-) {
-    float safe_reference_white = sanitize_bounded(reference_white, 0.0, pw);
-    // Match the tone mapping input sanitizer. Clamp each relative channel
-    // to [0, pw] first, then scale the resulting RGB uniformly if any
-    // channel would exceed the PQ peak after conversion to absolute light.
-    // Keep the relative RGB for colouring the trace.
-    positive_rgb = sanitize_bounded(rgb, 0.0, pw);
-    float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
-    float limit = pw / max(safe_reference_white, 1e-6);
+// Convert relative linear BT.2020 to nits. Limit all channels together
+// above the PQ ceiling and keep the bounded relative color for the trace.
+vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
+    float white = sanitize_bounded(reference_white, 0.0, pw);
+    bounded_rgb = sanitize_bounded(rgb, 0.0, pw);
+    float peak = max(max(bounded_rgb.r, bounded_rgb.g), bounded_rgb.b);
+    float limit = pw / max(white, 1e-6);
     if (peak > limit) {
-        positive_rgb *= limit / peak;
+        bounded_rgb *= limit / peak;
     }
-    return positive_rgb * safe_reference_white;
+    return bounded_rgb * white;
 }
 
-vec3 fetch_atlas_raw(ivec2 position) {
-    return texelFetch(LUTS_raw, position, 0).rgb;
+ivec2 forward_atlas_texel(ivec3 texel) {
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, RGB_TO_LAB_ROW + texel.z);
 }
 
 vec3 fetch_vectorscope_lut(ivec3 texel) {
-    ivec2 atlas_position = ivec2(
-        texel.x + texel.y * VECTORSCOPE_LUT_SIZE,
-        VECTORSCOPE_RGB_TO_LAB_ROW + texel.z
-    );
-    return fetch_atlas_raw(atlas_position);
+    return texelFetch(LUTS_raw, forward_atlas_texel(texel), 0).rgb;
 }
 
 void select_tetrahedron(
     vec3 fraction,
-    out ivec3 second_offset,
-    out ivec3 third_offset,
+    out bvec3 second_axes,
+    out bvec3 third_axes,
     out vec3 weights
 ) {
     // Step along the largest axis first, then the two largest axes.
@@ -3805,8 +3804,8 @@ void select_tetrahedron(
     bool x_ge_y = fraction.x >= fraction.y;
     bool x_ge_z = fraction.x >= fraction.z;
     bool y_ge_z = fraction.y >= fraction.z;
-    second_offset = ivec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
-    third_offset = ivec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
+    second_axes = bvec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
+    third_axes = bvec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
 
     float xy_min = min(fraction.x, fraction.y);
     float xy_max = max(fraction.x, fraction.y);
@@ -3817,40 +3816,36 @@ void select_tetrahedron(
     );
 }
 
+ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
+    return ivec3(
+        use_upper.x ? upper.x : lower.x,
+        use_upper.y ? upper.y : lower.y,
+        use_upper.z ? upper.z : lower.z
+    );
+}
+
 vec3 sample_vectorscope_rgb_to_jab(vec3 absolute_rgb) {
-    vec3 position = pq_eotf_inv(absolute_rgb) *
-                    float(VECTORSCOPE_LUT_LAST);
-    ivec3 base_texel = ivec3(floor(position));
-    vec3 fraction = fract(position);
+    ivec3 last_texel = ivec3(FORWARD_LUT_LAST);
+    vec3 position = pq_eotf_inv(absolute_rgb) * float(FORWARD_LUT_LAST);
+    ivec3 lower_texel = ivec3(floor(position));
+    ivec3 upper_texel = min(lower_texel + 1, last_texel);
 
-    ivec3 second_offset;
-    ivec3 third_offset;
+    bvec3 second_axes;
+    bvec3 third_axes;
     vec3 weights;
-    select_tetrahedron(
-        fraction,
-        second_offset,
-        third_offset,
-        weights
-    );
+    select_tetrahedron(fract(position), second_axes, third_axes, weights);
+    ivec3 texel1 = select_lut_texel(lower_texel, upper_texel, second_axes);
+    ivec3 texel2 = select_lut_texel(lower_texel, upper_texel, third_axes);
 
-    ivec3 last_texel = ivec3(VECTORSCOPE_LUT_LAST);
-    vec3 value0 = fetch_vectorscope_lut(base_texel);
-    vec3 value1 = fetch_vectorscope_lut(
-        min(base_texel + second_offset, last_texel)
-    );
-    vec3 value2 = fetch_vectorscope_lut(
-        min(base_texel + third_offset, last_texel)
-    );
-    vec3 value3 = fetch_vectorscope_lut(
-        min(base_texel + ivec3(1), last_texel)
-    );
-
-    return LUTS_mul * (
-        value0
-        + weights.x * (value1 - value0)
-        + weights.y * (value2 - value1)
-        + weights.z * (value3 - value2)
-    );
+    vec3 value0 = fetch_vectorscope_lut(lower_texel);
+    vec3 value1 = fetch_vectorscope_lut(texel1);
+    vec3 value2 = fetch_vectorscope_lut(texel2);
+    vec3 value3 = fetch_vectorscope_lut(upper_texel);
+    vec3 interpolated = value0
+                      + weights.x * (value1 - value0)
+                      + weights.y * (value2 - value1)
+                      + weights.z * (value3 - value2);
+    return LUTS_mul * interpolated;
 }
 
 uint vectorscope_bin(vec2 ab) {
@@ -3955,10 +3950,7 @@ void hook() {
     accumulate_preview_histogram();
     vec3 rgb = sample_vectorscope_input();
     vec3 positive_rgb;
-    vec3 absolute_rgb = sanitize_vectorscope_rgb(
-        rgb,
-        positive_rgb
-    );
+    vec3 absolute_rgb = relative_to_absolute_rgb(rgb, positive_rgb);
     vec3 jab = sample_vectorscope_rgb_to_jab(absolute_rgb);
     uint index = vectorscope_bin(jab.yz);
     float encoding_peak = max(
@@ -4198,7 +4190,8 @@ const float c2 = 2413.0 / 4096.0 * 32.0;
 const float c3 = 2392.0 / 4096.0 * 32.0;
 const float pw = 10000.0;
 
-// Map exposed, reference-white-relative RGB to normalized PQ LUT coordinates.
+// Fuse the relative-to-nits conversion and PQ normalization for the guide.
+// The peak limit matches relative_to_absolute_rgb in the application pass.
 vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
     vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, pw) : 0.0,
                     exposed_rgb.g > 0.0 ? min(exposed_rgb.g, pw) : 0.0,
@@ -4391,42 +4384,31 @@ vec3 sanitize_bounded(vec3 value, float lower_bound, float upper_bound) {
     );
 }
 
-vec3 sanitize_absolute_rgb(vec3 rgb) {
-    float safe_reference_white = sanitize_bounded(
-        reference_white,
-        0.0,
-        pw
-    );
-    vec3 positive_rgb = sanitize_bounded(rgb, 0.0, pw);
-    // Scale the sanitized RGB uniformly if its maximum channel in
-    // absolute light would exceed the PQ peak. This preserves the channel
-    // ratios after the per-channel sanitization.
-    float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
-    float limit = pw / max(safe_reference_white, 1e-6);
+// Convert relative linear BT.2020 to nits. Limit all channels together
+// above the PQ ceiling and keep the bounded relative color for the trace.
+vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
+    float white = sanitize_bounded(reference_white, 0.0, pw);
+    bounded_rgb = sanitize_bounded(rgb, 0.0, pw);
+    float peak = max(max(bounded_rgb.r, bounded_rgb.g), bounded_rgb.b);
+    float limit = pw / max(white, 1e-6);
     if (peak > limit) {
-        positive_rgb *= limit / peak;
+        bounded_rgb *= limit / peak;
     }
-    return positive_rgb * safe_reference_white;
+    return bounded_rgb * white;
 }
 
-vec3 fetch_atlas_raw(ivec2 position) {
-    return texelFetch(LUTS_raw, position, 0).rgb;
+ivec2 forward_atlas_texel(ivec3 texel) {
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, RGB_TO_LAB_ROW + texel.z);
+}
+
+ivec2 reverse_atlas_texel(ivec3 texel) {
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, LAB_TO_RGB_ROW + texel.x);
 }
 
 vec3 fetch_lut3d_raw(int lut, ivec3 texel) {
-    ivec2 atlas_position;
-    if (lut == RGB_TO_LAB_LUT) {
-        atlas_position = ivec2(
-            texel.x + texel.y * FORWARD_LUT_SIZE,
-            RGB_TO_LAB_ROW + texel.z
-        );
-    } else {
-        atlas_position = ivec2(
-            texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE,
-            LAB_TO_RGB_ROW + texel.x
-        );
-    }
-    return fetch_atlas_raw(atlas_position);
+    ivec2 position = lut == RGB_TO_LAB_LUT
+        ? forward_atlas_texel(texel) : reverse_atlas_texel(texel);
+    return texelFetch(LUTS_raw, position, 0).rgb;
 }
 
 // Select the two middle vertices of the tetrahedron and sort the fractional
@@ -4509,8 +4491,9 @@ float encode_output_lightness(float lightness) {
     return clamp((lightness - output_min_j) / range, 0.0, 1.0);
 }
 
-vec3 RGB_to_lut_coordinates(vec3 rgb) {
-    return pq_eotf_inv(sanitize_absolute_rgb(rgb));
+vec3 RGB_to_lut_coordinates(vec3 exposed_rgb) {
+    vec3 bounded_rgb;
+    return pq_eotf_inv(relative_to_absolute_rgb(exposed_rgb, bounded_rgb));
 }
 
 vec3 LAB_to_lut_coordinates(vec3 lab) {
@@ -4770,12 +4753,11 @@ vec3 tone_mapping(vec3 lab) {
 
 vec4 hook() {
     vec4 color = HOOKED_tex(HOOKED_pos);
-    color.rgb = apply_exposure(color.rgb);
-    color.rgb = RGB_to_LAB(color.rgb);
-    color.rgb = tone_mapping(color.rgb);
-    vec3 lab = color.rgb;
-    color.rgb = LAB_to_RGB(color.rgb);
-    color.rgb = recover_gamut_rgb(lab, color.rgb);
+    vec3 exposed_rgb = apply_exposure(color.rgb);
+    vec3 input_lab = RGB_to_LAB(exposed_rgb);
+    vec3 mapped_lab = tone_mapping(input_lab);
+    vec3 relative_rgb = LAB_to_RGB(mapped_lab);
+    color.rgb = recover_gamut_rgb(mapped_lab, relative_rgb);
     return color;
 }
 
