@@ -279,12 +279,16 @@
 //!VAR float input_avg_i
 //!VAR float exposure_ev
 //!VAR float exposed_max_i
+//!VAR uint input_range_measured
+//!VAR uint input_peak_dynamic
+//!VAR uint input_avg_measured
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
 //!VAR uint preview_metrics_count
 //!VAR float preview_metrics_max_width
 //!VAR float preview_metrics_widths[8]
+//!VAR vec4 preview_metrics_colors[8]
 //!VAR uint preview_metrics_glyphs[96]
 //!STORAGE
 
@@ -2099,7 +2103,7 @@ float to_float(uint x) {
 }
 
 struct MeteringMetrics {
-    // All fields are normalized PQ except the linear blend fraction.
+    // Luminance fields use normalized PQ. The blend fraction is linear.
     // maximum is the intensity white used by exposure constraints. max_rgb
     // is the channel peak used for the curve's input white.
     float maximum;
@@ -2111,6 +2115,11 @@ struct MeteringMetrics {
     float matrix_weight;
     float median;
     float diffuse_white;
+
+    // Track the selected inputs even when preview also runs the meter.
+    bool measured_range;
+    bool dynamic_peak;
+    bool measured_average;
 };
 
 // Clamp positive measurements; preserve zero as the missing-value sentinel.
@@ -2163,11 +2172,15 @@ bool measured_metering_enabled() {
 // [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
 MeteringMetrics resolve_metering_metrics(bool use_measured) {
     MeteringMetrics metrics;
+    metrics.measured_range = use_measured;
+    metrics.dynamic_peak = false;
+    metrics.measured_average = false;
     if (use_measured) {
         metrics.maximum = to_float(metered_max_i);
         metrics.max_rgb = uintBitsToFloat(metered_max_rgb);
         metrics.minimum = to_float(metered_min_i);
         if (enable_metering > 1) {
+            metrics.measured_average = true;
             metrics.average = to_float(metered_avg_i);
             metrics.histogram_average = sanitize_metadata_pq(
                 metered_histogram_average
@@ -2195,6 +2208,7 @@ MeteringMetrics resolve_metering_metrics(bool use_measured) {
         float static_min_luma = sanitize_metadata_nits(min_luma);
         bool has_pq_peak = pq_peak > 0.0;
         bool has_scene_peak = any(greaterThan(scene_max_rgb, vec3(0.0)));
+        metrics.dynamic_peak = has_pq_peak || has_scene_peak;
         if (has_pq_peak) {
             metrics.maximum = pq_peak;
         } else if (has_scene_peak) {
@@ -2743,6 +2757,9 @@ void publish_preview_metrics(MeteringMetrics metrics, float final_ev, float expo
     input_max_i = metrics.maximum;
     input_min_i = metrics.minimum;
     input_avg_i = metrics.average;
+    input_range_measured = uint(metrics.measured_range);
+    input_peak_dynamic = uint(metrics.dynamic_peak);
+    input_avg_measured = uint(metrics.measured_average);
     exposure_ev = final_ev;
     exposed_max_i = exposed_peak;
 }
@@ -4020,6 +4037,21 @@ const MetricsRow METRICS_ROWS[] = MetricsRow[](
 
 const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
 
+// Linear BT.2020 for #80BFFF, #D6A0FF and #808080 after the default
+// BT.709 gamut mapping and BT.1886 encoding. Defaults share the static tint.
+const vec3 METRIC_STATIC = vec3(0.352118, 0.507048, 0.945170);
+const vec3 METRIC_DYNAMIC = vec3(0.582406, 0.382997, 0.937753);
+const float METRIC_MISSING = 0.217870;
+
+vec3 metric_label_color(int value) {
+    if (value == VAL_INPUT_MAX && input_range_measured == 0u) {
+        return input_peak_dynamic != 0u ? METRIC_DYNAMIC : METRIC_STATIC;
+    }
+    if (value == VAL_INPUT_MIN && input_range_measured == 0u) return METRIC_STATIC;
+    if (value == VAL_INPUT_AVG && input_avg_measured == 0u) return METRIC_DYNAMIC;
+    return vec3(1.0);
+}
+
 // Values display in cd/m^2, EV, or a matrix blend fraction from 0 to 1.
 float metrics_row_value(int value) {
     if (value == VAL_INPUT_MAX) return pq_eotf(input_max_i);
@@ -4095,11 +4127,14 @@ float prepare_metric_row(uint row, int count, int metering) {
         preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
         preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
         preview_metrics_glyphs[cursor++] = FONT_COLON;
+        // RGB colors the label. W is the grayscale intensity of the value.
         // The selected average uses raw PQ zero for a missing measurement.
         if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
+            preview_metrics_colors[row] = vec4(METRIC_MISSING);
             preview_metrics_glyphs[cursor++] = FONT_MINUS;
             preview_metrics_glyphs[cursor++] = FONT_MINUS;
         } else {
+            preview_metrics_colors[row] = vec4(metric_label_color(entry.value), 1.0);
             cursor = write_metric_number(cursor, metrics_row_value(entry.value));
         }
     }
@@ -4957,12 +4992,6 @@ vec4 preview_plot_base(vec3 tint) {
         : PREVIEW_PANEL_BACKGROUND;
 }
 
-vec4 preview_plot_color(vec4 base, vec3 stroke, float coverage) {
-    // Blend over a premultiplied base, then return straight RGB for compositing.
-    vec4 layer = mix(base, vec4(stroke, 1.0), coverage);
-    return vec4(layer.rgb / layer.a, layer.a);
-}
-
 bool outside_panel_bounds(vec2 position, vec2 lower_bound, vec2 upper_bound) {
     return any(lessThan(position, lower_bound)) ||
            any(greaterThan(position, upper_bound));
@@ -5240,8 +5269,8 @@ vec4 draw_vectorscope(vec2 px) {
 const int PREVIEW_METRICS_CHARACTERS =
     preview_metrics_glyphs.length() / preview_metrics_widths.length();
 
-// Integrate the lit bitmap cells inside one output pixel, in font coordinates.
-float metrics_text_coverage(vec2 position, int row_count) {
+// Integrate premultiplied text color and coverage in font coordinates.
+vec4 metrics_text_coverage(vec2 position, int row_count) {
     const int advance = int(CHAR_W + SPACING);
     const int stride = int(LINE_H);
     float pixel_size = 1.0 / (SCALE * preview_scale());
@@ -5249,7 +5278,7 @@ float metrics_text_coverage(vec2 position, int row_count) {
     vec2 hi = position + 0.5 * pixel_size;
     ivec2 first = max(ivec2(floor(lo)), ivec2(0));
     ivec2 end = ivec2(ceil(hi));
-    float area = 0.0;
+    vec4 ink = vec4(0.0);
     for (int y = first.y; y < min(end.y, row_count * stride); y++) {
         int glyph_y = y % stride;
         if (glyph_y >= int(CHAR_H)) continue;
@@ -5259,15 +5288,18 @@ float metrics_text_coverage(vec2 position, int row_count) {
         for (int x = first.x; x < row_end; x++) {
             int glyph_x = x % advance;
             if (glyph_x >= int(CHAR_W)) continue;
-            uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + x / advance];
+            int column = x / advance;
+            uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + column];
             uint bit = uint(glyph_y * int(CHAR_W) + glyph_x);
             if ((glyph & (1u << bit)) != 0u) {
                 float width = signed_interval_overlap(lo.x, hi.x, float(x), float(x + 1));
-                area += width * height;
+                vec4 colors = preview_metrics_colors[row];
+                vec3 color = column < 3 ? colors.rgb : colors.www;
+                ink += vec4(color, 1.0) * (width * height);
             }
         }
     }
-    return clamp(area / (pixel_size * pixel_size), 0.0, 1.0);
+    return clamp(ink / (pixel_size * pixel_size), 0.0, 1.0);
 }
 
 vec4 draw_metrics_panel(vec2 px, float layout_height) {
@@ -5286,8 +5318,9 @@ vec4 draw_metrics_panel(vec2 px, float layout_height) {
         return vec4(0.0);
     }
 
-    float coverage = metrics_text_coverage((px - o0) / SCALE, row_count);
-    return preview_plot_color(PREVIEW_PANEL_BACKGROUND, vec3(1.0), coverage);
+    vec4 ink = metrics_text_coverage((px - o0) / SCALE, row_count);
+    vec4 layer = ink + PREVIEW_PANEL_BACKGROUND * (1.0 - ink.a);
+    return vec4(layer.rgb / layer.a, layer.a);
 }
 
 vec3 composite_preview_layer(vec3 color, vec4 layer) {
