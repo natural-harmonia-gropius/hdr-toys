@@ -2726,9 +2726,10 @@ OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured
     float weight = finite_float(scene_fast_strength)
         ? clamp(scene_fast_strength, 0.0, 1.0) : 0.0;
     float log_bayes = finite_float(scene_change_log_bayes) ? scene_change_log_bayes : 0.0;
+    // Convert conditional confidence back to the mass of this exact start.
     float probability = scene_confirmed_probability * scene_boundary_confidence;
     return OutputSceneResponse(true, scene_hard_cut > 0u, weight, log_bayes,
-                               scene_boundary_age, probability);
+                               scene_boundary_age, finite_float(probability) ? probability : 0.0);
 }
 
 const uint HISTORY_HOLD = 0u;
@@ -2768,11 +2769,13 @@ ExposurePolicy exposure_policy(
     TemporalStep step = evaluate_temporal_step(
         frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
     );
-    uint action = output_history_action(step, target == previous.target, direct, false, scene.hard_cut);
+    uint action = output_history_action(
+        step, target == previous.target, direct, false, scene.hard_cut
+    );
     // Only a consecutive, advancing pair can reconstruct the start of the
     // new shot from the one raw target we retain. Never reuse the old EV.
-    bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE &&
-                   scene.hard_cut && abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
+    bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE && scene.hard_cut &&
+                   abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
     return ExposurePolicy(action, step.elapsed, aligned ? scene.boundary_probability : 0.0);
 }
 
@@ -2780,13 +2783,17 @@ float output_temporal_time_scale(float normal_scale, float response_scale, float
     return mix(normal_scale, min(normal_scale, response_scale), weight);
 }
 
-// PTS-derived exponential blend coefficient for the curve LUT.
-float ramp_alpha(float delta_time, float time_scale) {
+// Shared media-time decay for the opening exposure pair and the curve LUT.
+float temporal_retention(float delta_time, float time_scale) {
     float time_constant = max(
         temporal_stable_duration * time_scale,
         TEMPORAL_MIN_TIME_CONSTANT
     );
-    return 1.0 - exp(-delta_time / time_constant);
+    return exp(-delta_time / time_constant);
+}
+
+float ramp_alpha(float delta_time, float time_scale) {
+    return 1.0 - temporal_retention(delta_time, time_scale);
 }
 
 struct WolfUpdate {
@@ -2835,7 +2842,9 @@ WolfUpdate exposure_wolf_update(
 // confirms the change. Give it bounded influence if the target is still
 // moving. A normal cut, stale candidate or unprotected start resets directly.
 float initial_exposure_ev(ExposureHistory previous, ExposurePolicy policy, float target) {
-    if (policy.first_sample_probability <= 0.0 || previous.protection_phase <= 0.0) return target;
+    if (policy.first_sample_probability <= 0.0 || previous.protection_phase <= 0.0) {
+        return target;
+    }
 
     float delta = previous.target - target;
     float motion = smoothstep(EXPOSURE_PROTECTION_TARGET_STEP_EV,
@@ -2844,7 +2853,7 @@ float initial_exposure_ev(ExposureHistory previous, ExposurePolicy policy, float
     // Normalize the decayed first sample against a unit-weight current
     // sample. The squared WoLF weight rejects an isolated first-frame flash.
     float scaled = delta / EXPOSURE_WOLF_OUTLIER_EV;
-    float retained = 1.0 - ramp_alpha(policy.elapsed, OUTPUT_TEMPORAL_SCENE_TIME_SCALE);
+    float retained = temporal_retention(policy.elapsed, OUTPUT_TEMPORAL_SCENE_TIME_SCALE);
     float share = retained / (1.0 + retained + scaled * scaled);
     return target + delta * (policy.first_sample_probability * protection * motion * share);
 }
