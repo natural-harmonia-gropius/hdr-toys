@@ -2659,6 +2659,8 @@ struct OutputSceneResponse {
     bool hard_cut;
     float response_weight;
     float change_log_bayes;
+    float boundary_age;
+    float boundary_probability;
 };
 
 struct ExposureHistory {
@@ -2673,6 +2675,7 @@ struct ExposureHistory {
 struct ExposurePolicy {
     uint action;
     float elapsed;
+    float first_sample_probability;
 };
 
 struct ExposureFilterStep {
@@ -2717,13 +2720,15 @@ OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured
                    abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <=
                        EXPOSURE_PTS_EPSILON;
     if (!current) {
-        return OutputSceneResponse(false, false, 0.0, 0.0);
+        return OutputSceneResponse(false, false, 0.0, 0.0, 0.0, 0.0);
     }
     // Redraws of the same observation reuse its latched response.
     float weight = finite_float(scene_fast_strength)
         ? clamp(scene_fast_strength, 0.0, 1.0) : 0.0;
     float log_bayes = finite_float(scene_change_log_bayes) ? scene_change_log_bayes : 0.0;
-    return OutputSceneResponse(true, scene_hard_cut > 0u, weight, log_bayes);
+    float probability = scene_confirmed_probability * scene_boundary_confidence;
+    return OutputSceneResponse(true, scene_hard_cut > 0u, weight, log_bayes,
+                               scene_boundary_age, probability);
 }
 
 const uint HISTORY_HOLD = 0u;
@@ -2756,15 +2761,19 @@ ExposureHistory read_exposure_history() {
 
 ExposurePolicy exposure_policy(
     FrameContext frame, ExposureHistory previous, float target,
-    bool direct, bool reset, bool hard_cut
+    bool direct, bool reset, OutputSceneResponse scene
 ) {
     bool valid = !reset && previous.valid && finite_float(previous.ev) &&
                  finite_float(previous.variance) && previous.variance > 0.0;
     TemporalStep step = evaluate_temporal_step(
         frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
     );
-    uint action = output_history_action(step, target == previous.target, direct, false, hard_cut);
-    return ExposurePolicy(action, step.elapsed);
+    uint action = output_history_action(step, target == previous.target, direct, false, scene.hard_cut);
+    // Only a consecutive, advancing pair can reconstruct the start of the
+    // new shot from the one raw target we retain. Never reuse the old EV.
+    bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE &&
+                   scene.hard_cut && abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
+    return ExposurePolicy(action, step.elapsed, aligned ? scene.boundary_probability : 0.0);
 }
 
 float output_temporal_time_scale(float normal_scale, float response_scale, float weight) {
@@ -2822,11 +2831,32 @@ WolfUpdate exposure_wolf_update(
     return WolfUpdate(clamp(gain, 0.0, 1.0), next_variance);
 }
 
+// A protected first observation may already be on screen when the second
+// confirms the change. Give it bounded influence if the target is still
+// moving. A normal cut, stale candidate or unprotected start resets directly.
+float initial_exposure_ev(ExposureHistory previous, ExposurePolicy policy, float target) {
+    if (policy.first_sample_probability <= 0.0 || previous.protection_phase <= 0.0) return target;
+
+    float delta = previous.target - target;
+    float motion = smoothstep(EXPOSURE_PROTECTION_TARGET_STEP_EV,
+                              EXPOSURE_PROTECTION_TRIGGER_EV, abs(delta));
+    float protection = smoothstep(0.0, 1.0, previous.protection_phase);
+    // Normalize the decayed first sample against a unit-weight current
+    // sample. The squared WoLF weight rejects an isolated first-frame flash.
+    float scaled = delta / EXPOSURE_WOLF_OUTLIER_EV;
+    float retained = 1.0 - ramp_alpha(policy.elapsed, OUTPUT_TEMPORAL_SCENE_TIME_SCALE);
+    float share = retained / (1.0 + retained + scaled * scaled);
+    return target + delta * (policy.first_sample_probability * protection * motion * share);
+}
+
 ExposureFilterStep stabilize_auto_exposure(
     ExposureHistory previous, ExposurePolicy policy, float target, float response_weight
 ) {
     if (policy.action == HISTORY_HOLD) {
         return ExposureFilterStep(previous.ev, previous.variance);
+    }
+    if (policy.action == HISTORY_RESET) {
+        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), 1.0);
     }
     if (policy.action != HISTORY_UPDATE) return ExposureFilterStep(target, 1.0);
 
@@ -2856,7 +2886,7 @@ float protect_auto_exposure(
 ) {
     if (!scene.current) return 0.0;
     if (policy.action == HISTORY_HOLD) return previous.protection_phase;
-    // Confirmed cuts, discontinuities and direct controls have no filter lag.
+    // Cuts start a fresh history. Never carry protection across the reset.
     if (policy.action != HISTORY_UPDATE) return 0.0;
 
     float error_ev = target - previous.ev;
@@ -3113,7 +3143,7 @@ ExposureDecision update_exposure_history(
     bool direct = target.mode != EXPOSURE_AUTO_MEASURED;
     float ev = finite_float(target.ev)
         ? clamp(target.ev, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
-    ExposurePolicy policy = exposure_policy(frame, previous, ev, direct, reset, scene.hard_cut);
+    ExposurePolicy policy = exposure_policy(frame, previous, ev, direct, reset, scene);
     ExposureFilterStep filtered = stabilize_auto_exposure(
         previous, policy, ev, scene.response_weight
     );
