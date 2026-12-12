@@ -4893,14 +4893,25 @@ vec3 encode_forward_coordinates(vec3 exposed_rgb) {
     return pq_eotf_inv(relative_to_absolute_rgb(exposed_rgb, bounded_rgb));
 }
 
-float safe_chroma_unit(float tone) {
-    return max(chroma_unit(tone), 1e-6);
+// Chroma compression and every reverse lookup share one lightness slice.
+// Keep its LUT coordinate separate from the profile's physical chroma scale.
+struct ReverseSlice {
+    float coordinate;
+    float unit;
+};
+
+ReverseSlice reverse_slice(float lightness) {
+    float tone = max(lightness, 0.0);
+    return ReverseSlice(encode_output_lightness(tone), chroma_unit(tone));
 }
 
-vec3 encode_reverse_coordinates(vec3 tone_color) {
-    float tone = max(tone_color.x, 0.0);
-    vec2 ratio = tone_color.yz / safe_chroma_unit(tone);
-    return vec3(encode_output_lightness(tone), encode_chroma_coordinates(ratio));
+float safe_chroma_unit(ReverseSlice slice) {
+    return max(slice.unit, 1e-6);
+}
+
+vec3 encode_reverse_coordinates(ReverseSlice slice, vec2 chroma) {
+    vec2 ratio = chroma / safe_chroma_unit(slice);
+    return vec3(slice.coordinate, encode_chroma_coordinates(ratio));
 }
 
 vec3 sample_forward_lut(vec3 rgb) {
@@ -4912,8 +4923,8 @@ vec3 apply_exposure(vec3 rgb) {
     return rgb * exposure_scale;
 }
 
-vec3 sample_reverse_lut(vec3 tone_color) {
-    vec3 coordinates = encode_reverse_coordinates(tone_color);
+vec3 sample_reverse_lut(ReverseSlice slice, vec2 chroma) {
+    vec3 coordinates = encode_reverse_coordinates(slice, chroma);
     return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
 }
 
@@ -5002,11 +5013,10 @@ float curve_chroma_gain(float tone) {
     return curve_contrast_gain(weight);
 }
 
-bool chroma_correction_is_valid(vec2 chroma, float lightness, vec3 rgb) {
+bool chroma_correction_is_valid(vec2 chroma, ReverseSlice slice, vec3 rgb) {
     // Reject coordinates that would be silently clipped by the LUT shapers.
     // Clipping components independently can change hue.
-    vec2 ratio_limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) *
-                       safe_chroma_unit(lightness);
+    vec2 ratio_limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) * safe_chroma_unit(slice);
     if (any(greaterThan(abs(chroma), ratio_limit))) {
         return false;
     }
@@ -5020,20 +5030,20 @@ float boundary_hue(vec2 chroma) {
     return fract(atan(chroma.y, chroma.x) / TAU + 1.0);
 }
 
-float sample_chroma_boundary(vec2 chroma, float lightness) {
+float sample_chroma_boundary(vec2 chroma, ReverseSlice slice) {
     float hue = boundary_hue(chroma);
     ivec2 last_texel = ivec2(BOUNDARY_HUE_INTERVALS, BOUNDARY_LIGHTNESS_INTERVALS);
-    vec2 position = vec2(hue, encode_output_lightness(lightness)) * vec2(last_texel);
+    vec2 position = vec2(hue, slice.coordinate) * vec2(last_texel);
     // The duplicated hue-zero column preserves interpolation across the seam.
     vec2 coordinates = (position + 0.5) / CHROMA_BOUNDARY_size;
     float ratio = CHROMA_BOUNDARY_mul *
                   textureLod(CHROMA_BOUNDARY_raw, coordinates, 0.0).x;
     // Match encode_reverse_coordinates even when the lookup clamps tone.
-    return max(ratio, 0.0) * safe_chroma_unit(lightness);
+    return max(ratio, 0.0) * safe_chroma_unit(slice);
 }
 
-vec2 constrain_chroma(vec2 chroma, float lightness) {
-    if (chroma_unit(lightness) <= 0.0) {
+vec2 constrain_chroma(vec2 chroma, ReverseSlice slice) {
+    if (slice.unit <= 0.0) {
         return vec2(0.0);
     }
     if (all(equal(chroma, vec2(0.0)))) {
@@ -5044,7 +5054,7 @@ vec2 constrain_chroma(vec2 chroma, float lightness) {
     // The mapped chroma approaches that limit as the input increases.
     const float knee = 0.8;
     float magnitude = length(chroma);
-    float limit = sample_chroma_boundary(chroma, lightness);
+    float limit = sample_chroma_boundary(chroma, slice);
     float knee_chroma = knee * limit;
     if (magnitude <= knee_chroma) {
         return chroma;
@@ -5055,24 +5065,25 @@ vec2 constrain_chroma(vec2 chroma, float lightness) {
     return chroma * (mapped_chroma / magnitude);
 }
 
-vec3 recover_gamut_rgb(vec3 tone_color, vec3 rgb) {
-    if (chroma_correction_is_valid(tone_color.yz, tone_color.x, rgb)) {
+vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
+    vec3 rgb = sample_reverse_lut(slice, chroma);
+    if (chroma_correction_is_valid(chroma, slice, rgb)) {
         return rgb;
     }
 
     // If the mapped RGB or chroma coordinates fail validation, test
     // smaller chroma at the same lightness and hue. Keep each passing RGB
     // so returning the last accepted candidate needs no extra LUT lookup.
-    vec3 neutral = sample_reverse_lut(vec3(tone_color.x, 0.0, 0.0));
-    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), tone_color.x, neutral)
+    vec3 neutral = sample_reverse_lut(slice, vec2(0.0));
+    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), slice, neutral)
         ? neutral : vec3(0.0);
     float lower_scale = 0.0;
     float upper_scale = 1.0;
     for (int iteration = 0; iteration < 12; iteration++) {
         float middle_scale = 0.5 * (lower_scale + upper_scale);
-        vec2 candidate_chroma = tone_color.yz * middle_scale;
-        vec3 candidate_rgb = sample_reverse_lut(vec3(tone_color.x, candidate_chroma));
-        if (chroma_correction_is_valid(candidate_chroma, tone_color.x, candidate_rgb)) {
+        vec2 candidate_chroma = chroma * middle_scale;
+        vec3 candidate_rgb = sample_reverse_lut(slice, candidate_chroma);
+        if (chroma_correction_is_valid(candidate_chroma, slice, candidate_rgb)) {
             lower_scale = middle_scale;
             valid_rgb = candidate_rgb;
         } else {
@@ -5164,16 +5175,15 @@ vec3 tone_mapping(vec3 tone_color) {
     vec2 desired_chroma = correct_chroma(
         tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
     );
-    return vec3(mapped_tone, constrain_chroma(desired_chroma, mapped_tone));
+    ReverseSlice slice = reverse_slice(mapped_tone);
+    return recover_gamut_rgb(slice, constrain_chroma(desired_chroma, slice));
 }
 
 vec4 hook() {
     vec4 color = HOOKED_tex(HOOKED_pos);
     vec3 exposed_rgb = apply_exposure(color.rgb);
     vec3 input_color = sample_forward_lut(exposed_rgb);
-    vec3 mapped_color = tone_mapping(input_color);
-    vec3 relative_rgb = sample_reverse_lut(mapped_color);
-    color.rgb = recover_gamut_rgb(mapped_color, relative_rgb);
+    color.rgb = tone_mapping(input_color);
     return color;
 }
 
