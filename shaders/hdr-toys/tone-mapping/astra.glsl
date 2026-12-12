@@ -3037,13 +3037,16 @@ void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
 // white anchors, use a contrast ratio of at least 1, or 0 for zero black.
 const float REVERSE_LUT_HK_LIGHTNESS_MARGIN = 0.0096;
 
+float reverse_tone_ceiling(float white) {
+    return white + hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
+}
+
 void publish_output_lightness_range() {
     output_max_tone = luminance_to_tone(reference_white);
     output_min_tone = contrast_ratio > 0.0
         ? luminance_to_tone(reference_white / contrast_ratio)
         : 0.0;
-    reverse_max_tone = output_max_tone +
-        hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
+    reverse_max_tone = reverse_tone_ceiling(output_max_tone);
 }
 
 void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
@@ -3505,11 +3508,10 @@ float evaluate_tone_curve(float x) {
 }
 
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
-// RGB coordinates encode absolute nits in PQ. LAB denotes (Jhk, a, b)
-// throughout the atlas. Reverse coordinates encode (Jhk, a/Jhk, b/Jhk).
-// The reverse LUT uses x = a_index + 65*b_index and rows 65..193 for Jhk.
-// Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
-// ratios. Row 194 dispatches 1024 curve samples at J = index / 1023.
+// PQ coordinates encode absolute RGB in nits. Each entry stores curve-domain
+// lightness and two signed working-space chroma components. The reverse LUT
+// packs their shaped ratios as x = u + 65*v, with tone in rows 65..193.
+// Row 194 dispatches 1024 curve samples at tone = index / 1023.
 // The curve lives in the FP32 display buffer, independent of atlas precision.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
 // tone mapping, highlight lightness and vectorscope passes in sync.
@@ -3521,52 +3523,60 @@ const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
 const int LUT_ATLAS_WIDTH = FORWARD_LUT_SIZE * FORWARD_LUT_SIZE;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const int CURVE_ROW = LAB_TO_RGB_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
+const int CURVE_ROW = REVERSE_LUT_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
 const int CURVE_SIZE = 1024;
 
-// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// The signed chroma shaper concentrates both chroma ratio axes near
 // neutral. The limits bound the two representable ratios independently.
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
 
-vec3 lut_coordinates_to_relative_rgb(vec3 coordinates) {
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
+
+vec3 decode_forward_coordinates(vec3 coordinates) {
     vec3 absolute_rgb = pq_eotf(coordinates);
     return absolute_rgb / max(reference_white, 1e-6);
 }
 
 float decode_signed_coordinate(float coordinate, float limit) {
-    float qmax = limit / (limit + AB_RATIO_SCALE);
+    float qmax = limit / (limit + CHROMA_RATIO_SCALE);
     float signed_coordinate = 2.0 * coordinate - 1.0;
     // Atlas coordinates span [0, 1], so q <= qmax < 1.
     float q = abs(signed_coordinate) * qmax;
-    float value = AB_RATIO_SCALE * q / (1.0 - q);
+    float value = CHROMA_RATIO_SCALE * q / (1.0 - q);
     return sign(signed_coordinate) * value;
 }
 
-vec3 lut_coordinates_to_LAB(vec3 coordinates) {
-    float L = mix(output_min_tone, reverse_max_tone, coordinates.x);
-    float a_ratio = decode_signed_coordinate(coordinates.y, A_RATIO_LIMIT);
-    float b_ratio = decode_signed_coordinate(coordinates.z, B_RATIO_LIMIT);
-    return vec3(L, a_ratio * L, b_ratio * L);
+vec3 decode_reverse_coordinates(vec3 coordinates) {
+    float tone = mix(output_min_tone, reverse_max_tone, coordinates.x);
+    vec2 ratio = vec2(
+        decode_signed_coordinate(coordinates.y, CHROMA_X_LIMIT),
+        decode_signed_coordinate(coordinates.z, CHROMA_Y_LIMIT)
+    );
+    return vec3(tone, ratio * chroma_unit(tone));
 }
 
-vec3 atlas_to_RGB_lut_coordinates(ivec2 atlas_position) {
+vec3 atlas_to_forward_coordinates(ivec2 atlas_position) {
     uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
         column % uint(FORWARD_LUT_SIZE),
         column / uint(FORWARD_LUT_SIZE),
-        atlas_position.y - RGB_TO_LAB_ROW
+        atlas_position.y - FORWARD_LUT_ROW
     );
     return vec3(lut_texel) / float(FORWARD_LUT_LAST);
 }
 
-vec3 atlas_to_LAB_lut_coordinates(ivec2 atlas_position) {
+vec3 atlas_to_reverse_coordinates(ivec2 atlas_position) {
     uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
-        atlas_position.y - LAB_TO_RGB_ROW,
+        atlas_position.y - REVERSE_LUT_ROW,
         column % uint(REVERSE_CHROMA_LUT_SIZE),
         column / uint(REVERSE_CHROMA_LUT_SIZE)
     );
@@ -3581,16 +3591,16 @@ void store_atlas(ivec2 atlas_position, vec3 value) {
     imageStore(out_image, atlas_position, vec4(value, 1.0));
 }
 
-void generate_RGB_to_LAB_lut(ivec2 atlas_position) {
-    vec3 coordinates = atlas_to_RGB_lut_coordinates(atlas_position);
-    vec3 relative_rgb = lut_coordinates_to_relative_rgb(coordinates);
+void generate_forward_lut(ivec2 atlas_position) {
+    vec3 coordinates = atlas_to_forward_coordinates(atlas_position);
+    vec3 relative_rgb = decode_forward_coordinates(coordinates);
     store_atlas(atlas_position, relative_rgb_to_tone_color(relative_rgb));
 }
 
-void generate_LAB_to_RGB_lut(ivec2 atlas_position) {
-    vec3 coordinates = atlas_to_LAB_lut_coordinates(atlas_position);
-    vec3 lab = lut_coordinates_to_LAB(coordinates);
-    store_atlas(atlas_position, tone_color_to_relative_rgb(lab));
+void generate_reverse_lut(ivec2 atlas_position) {
+    vec3 coordinates = atlas_to_reverse_coordinates(atlas_position);
+    vec3 tone_color = decode_reverse_coordinates(coordinates);
+    store_atlas(atlas_position, tone_color_to_relative_rgb(tone_color));
 }
 
 bool finite_float(float value) {
@@ -3643,10 +3653,10 @@ void generate_lut_atlas_texel(ivec2 atlas_position) {
         return;
     }
 
-    if (atlas_position.y < LAB_TO_RGB_ROW) {
-        generate_RGB_to_LAB_lut(atlas_position);
+    if (atlas_position.y < REVERSE_LUT_ROW) {
+        generate_forward_lut(atlas_position);
     } else if (atlas_position.y < CURVE_ROW) {
-        generate_LAB_to_RGB_lut(atlas_position);
+        generate_reverse_lut(atlas_position);
     } else if (atlas_position.x < CURVE_SIZE) {
         generate_curve_lut(atlas_position.x);
     }
@@ -3666,9 +3676,9 @@ void hook() {
 //!COMPUTE 16 8
 //!DESC tone mapping (astra, chroma boundary)
 
-// CHROMA_BOUNDARY stores C/Jhk for each hue and reverse-LUT lightness row.
+// CHROMA_BOUNDARY stores chroma in units of chroma_unit(tone) per hue and row.
 // Columns 0..360 cover the hue circle in degrees, with 360 repeating 0.
-// Search after LUT generation using the same Jhk range, a/b shapers and
+// Search after LUT generation using the same tone range, chroma shapers and
 // RGB interpolation as the application pass. Test finite, nonnegative RGB
 // along each hue ray within the representable chroma coordinates.
 const int FORWARD_LUT_SIZE = 65;
@@ -3676,24 +3686,37 @@ const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
 const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
+
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
 
 const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
 float encode_signed_coordinate(float value, float limit) {
-    float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
+    float maximum_magnitude = limit / (limit + CHROMA_RATIO_SCALE);
+    float signed_magnitude = value / (abs(value) + CHROMA_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
+vec2 encode_chroma_coordinates(vec2 ratio) {
+    return vec2(
+        encode_signed_coordinate(ratio.x, CHROMA_X_LIMIT),
+        encode_signed_coordinate(ratio.y, CHROMA_Y_LIMIT)
+    );
+}
+
 ivec2 reverse_atlas_texel(ivec3 texel) {
-    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, LAB_TO_RGB_ROW + texel.x);
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
 }
 
 vec3 boundary_fetch_rgb(ivec3 texel) {
@@ -3701,16 +3724,13 @@ vec3 boundary_fetch_rgb(ivec3 texel) {
 }
 
 vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
-    vec2 encoded = vec2(
-        encode_signed_coordinate(ratio.x, A_RATIO_LIMIT),
-        encode_signed_coordinate(ratio.y, B_RATIO_LIMIT)
-    );
+    vec2 encoded = encode_chroma_coordinates(ratio);
     vec2 position = encoded * float(REVERSE_CHROMA_LUT_LAST);
     ivec2 lower = ivec2(floor(position));
     ivec2 upper = min(lower + ivec2(1), ivec2(REVERSE_CHROMA_LUT_LAST));
     vec2 weight = fract(position);
 
-    // At an exact Jhk row, the final pass's tetrahedral interpolation reduces
+    // At an exact tone row, the final pass's tetrahedral interpolation reduces
     // to these two triangles. Bilinear interpolation here would measure a
     // different RGB boundary, especially around highly saturated blues.
     bool a_major = weight.x >= weight.y;
@@ -3731,7 +3751,7 @@ bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
 }
 
 float find_chroma_boundary(vec2 direction, int lightness_index) {
-    vec2 bounds = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT) /
+    vec2 bounds = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) /
                   max(abs(direction), vec2(1e-6));
     float ratio_max = min(bounds.x, bounds.y);
 
@@ -3762,16 +3782,16 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     return lower;
 }
 
-// As Jhk approaches a zero black point from above, the first nonblack
+// As tone approaches a zero black point from above, the first nonblack
 // row contributes the texel at ceil(position) in chroma texel coordinates.
 // Its RGB signs stay fixed until the ray crosses a grid line on either
 // axis. Visit each interval in order because a ray can reenter the gamut.
 float find_black_row_chroma_boundary(vec2 direction) {
     vec2 direction_magnitude = max(abs(direction), vec2(1e-9));
-    vec2 limit = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT);
+    vec2 limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT);
     vec2 extent = limit / direction_magnitude;
     float ratio_max = min(extent.x, extent.y);
-    vec2 encoded_step = (limit / (limit + AB_RATIO_SCALE)) /
+    vec2 encoded_step = (limit / (limit + CHROMA_RATIO_SCALE)) /
                         (0.5 * float(REVERSE_CHROMA_LUT_LAST));
     vec2 next_knot = vec2(1.0);
     float entry_ratio = 0.0;
@@ -3779,15 +3799,13 @@ float find_black_row_chroma_boundary(vec2 direction) {
     // From the grid center each axis can cross at most half its intervals.
     for (int knot = 0; knot <= REVERSE_CHROMA_LUT_LAST; knot++) {
         vec2 encoded_knot = next_knot * encoded_step;
-        // Invert the shaper to compare the two crossings in C/Jhk.
-        vec2 crossings = (AB_RATIO_SCALE * encoded_knot) /
+        // Invert the shaper to compare the two crossings in chroma ratio.
+        vec2 crossings = (CHROMA_RATIO_SCALE * encoded_knot) /
                          (max(1.0 - encoded_knot, vec2(1e-9)) * direction_magnitude);
         float next_ratio = min(min(crossings.x, crossings.y), ratio_max);
         float probe = 0.5 * (entry_ratio + next_ratio);
         vec2 ratio = direction * probe;
-        vec2 position = vec2(encode_signed_coordinate(ratio.x, A_RATIO_LIMIT),
-                             encode_signed_coordinate(ratio.y, B_RATIO_LIMIT)) *
-                        float(REVERSE_CHROMA_LUT_LAST);
+        vec2 position = encode_chroma_coordinates(ratio) * float(REVERSE_CHROMA_LUT_LAST);
         vec3 rgb = LUTS_mul * boundary_fetch_rgb(ivec3(1, ivec2(ceil(position))));
         if (!boundary_rgb_is_valid(rgb)) {
             return entry_ratio;
@@ -3801,17 +3819,19 @@ float find_black_row_chroma_boundary(vec2 direction) {
     return ratio_max;
 }
 
+vec2 boundary_direction(int column) {
+    float hue = TAU * float(column) / float(BOUNDARY_HUE_INTERVALS);
+    return vec2(cos(hue), sin(hue));
+}
+
 void hook() {
     ivec2 position = ivec2(gl_GlobalInvocationID.xy);
     if (position.x >= BOUNDARY_HUE_INTERVALS ||
         position.y > BOUNDARY_LIGHTNESS_INTERVALS) {
         return;
     }
-    float hue = TAU * float(position.x) /
-                float(BOUNDARY_HUE_INTERVALS);
-    vec2 direction = vec2(cos(hue), sin(hue));
-
-    float boundary = position.y == 0 && output_min_tone <= 0.0
+    vec2 direction = boundary_direction(position.x);
+    float boundary = position.y == 0 && chroma_unit(output_min_tone) <= 0.0
         ? find_black_row_chroma_boundary(direction)
         : find_chroma_boundary(direction, position.y);
 
@@ -3862,13 +3882,13 @@ void hook() {
 //!DESC metering (preview, collect scope samples)
 
 // Sample the linear RGB input before exposure, convert with the forward
-// LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
-// a/b range fall in the edge bins.
+// LUT and scatter chroma into a 96x96 density map. Points beyond the plotted
+// range fall in the edge bins.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
+const int FORWARD_LUT_ROW = 0;
 const uint VECTORSCOPE_SIZE = 96u;
-const float VECTORSCOPE_AB_RANGE = 0.36;
+const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float VECTORSCOPE_COLOR_SCALE = 65535.0;
 
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -3916,7 +3936,7 @@ vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
 }
 
 ivec2 forward_atlas_texel(ivec3 texel) {
-    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, RGB_TO_LAB_ROW + texel.z);
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, FORWARD_LUT_ROW + texel.z);
 }
 
 vec3 fetch_vectorscope_lut(ivec3 texel) {
@@ -3954,7 +3974,7 @@ ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
     );
 }
 
-vec3 sample_vectorscope_rgb_to_jab(vec3 absolute_rgb) {
+vec3 sample_vectorscope_color(vec3 absolute_rgb) {
     ivec3 last_texel = ivec3(FORWARD_LUT_LAST);
     vec3 position = pq_eotf_inv(absolute_rgb) * float(FORWARD_LUT_LAST);
     ivec3 lower_texel = ivec3(floor(position));
@@ -3978,11 +3998,15 @@ vec3 sample_vectorscope_rgb_to_jab(vec3 absolute_rgb) {
     return LUTS_mul * interpolated;
 }
 
-uint vectorscope_bin(vec2 ab) {
-    vec2 coordinate = vec2(
-        0.5 + 0.5 * ab.x / VECTORSCOPE_AB_RANGE,
-        0.5 - 0.5 * ab.y / VECTORSCOPE_AB_RANGE
+vec2 vectorscope_coordinates(vec2 chroma) {
+    return vec2(
+        0.5 + 0.5 * chroma.x / VECTORSCOPE_CHROMA_RANGE,
+        0.5 - 0.5 * chroma.y / VECTORSCOPE_CHROMA_RANGE
     );
+}
+
+uint vectorscope_bin(vec2 chroma) {
+    vec2 coordinate = vectorscope_coordinates(chroma);
     uvec2 bin = min(
         uvec2(sanitize_bounded(coordinate, 0.0, 1.0) *
               float(VECTORSCOPE_SIZE)),
@@ -4083,8 +4107,8 @@ void hook() {
     vec3 rgb = sample_vectorscope_input();
     vec3 positive_rgb;
     vec3 absolute_rgb = relative_to_absolute_rgb(rgb, positive_rgb);
-    vec3 jab = sample_vectorscope_rgb_to_jab(absolute_rgb);
-    uint index = vectorscope_bin(jab.yz);
+    vec3 tone_color = sample_vectorscope_color(absolute_rgb);
+    uint index = vectorscope_bin(tone_color.yz);
     float encoding_peak = max(
         max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b),
         1.0
@@ -4163,11 +4187,19 @@ float J_to_I(float J) {
     return (J + d0) / (1.0 + d - d * (J + d0));
 }
 
-// The histogram's yellow curve projects the 1D LUT onto the scalar neutral
-// axis using PQ, I_z and J. The full RGB LUT path can
-// give slightly different results for gray pixels because their a/b
-// components can be nonzero.
-float sample_preview_curve_j(float coordinate) {
+// Project the neutral tone curve onto the PQ histogram. The default
+// profile can convert directly since Iz uses 1.7 times the PQ exponent.
+float pq_to_tone(float code) {
+    const float pq_black = pow(c1, m2);
+    return I_to_J(pow(clamp(code, pq_black, 1.0), 1.7));
+}
+
+float tone_to_pq(float tone) {
+    const float pq_black = pow(c1, m2);
+    float iz = max(J_to_I(tone), 0.0);
+    return clamp(pow(iz, 1.0 / 1.7), pq_black, 1.0);
+}
+float sample_preview_curve(float coordinate) {
     const int last = curve_display_values.length() - 1;
     float position = clamp(coordinate, 0.0, 1.0) * float(last);
     int lower_index = int(floor(position));
@@ -4177,13 +4209,8 @@ float sample_preview_curve_j(float coordinate) {
 }
 
 float preview_curve_pq(float pq_coordinate) {
-    // Iz uses 1.7 times the PQ exponent. The PQ code for zero nits is c1^m2.
-    const float pq_black = pow(c1, m2);
-    float input_pq = clamp(pq_coordinate, pq_black, 1.0);
-    float input_j = I_to_J(pow(input_pq, 1.7));
-    float output_j = sample_preview_curve_j(input_j);
-    float output_iz = max(J_to_I(output_j), 0.0);
-    return clamp(pow(output_iz, 1.0 / 1.7), pq_black, 1.0);
+    float input_tone = pq_to_tone(pq_coordinate);
+    return tone_to_pq(sample_preview_curve(input_tone));
 }
 
 void prepare_preview_histogram_bin(uint index) {
@@ -4365,7 +4392,7 @@ void hook() {
 
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
+const int FORWARD_LUT_ROW = 0;
 
 // SMPTE ST 2084 (PQ).
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -4377,7 +4404,7 @@ const float pw = 10000.0;
 
 // Fuse the relative-to-nits conversion and PQ normalization for the guide.
 // The peak limit matches relative_to_absolute_rgb in the application pass.
-vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
+vec3 encode_guide_coordinates(vec3 exposed_rgb) {
     vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, pw) : 0.0,
                     exposed_rgb.g > 0.0 ? min(exposed_rgb.g, pw) : 0.0,
                     exposed_rgb.b > 0.0 ? min(exposed_rgb.b, pw) : 0.0);
@@ -4388,22 +4415,22 @@ vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
 }
 
 // The guide interpolates R and B in two adjacent G slices of the forward LUT.
-float sample_guide_jhk(vec3 coordinates) {
+float sample_forward_tone(vec3 coordinates) {
     vec3 p = float(FORWARD_LUT_LAST) * coordinates;
     float g = min(floor(p.g), float(FORWARD_LUT_LAST - 1));
-    vec2 texel = vec2(p.r + float(FORWARD_LUT_SIZE) * g, float(RGB_TO_LAB_ROW) + p.b);
+    vec2 texel = vec2(p.r + float(FORWARD_LUT_SIZE) * g, float(FORWARD_LUT_ROW) + p.b);
     vec2 uv = (texel + 0.5) / LUTS_size;
-    float j0 = textureLod(LUTS_raw, uv, 0.0).x;
+    float tone0 = textureLod(LUTS_raw, uv, 0.0).x;
     float slice_step = float(FORWARD_LUT_SIZE) / LUTS_size.x;
-    float j1 = textureLod(LUTS_raw, uv + vec2(slice_step, 0.0), 0.0).x;
-    return LUTS_mul * mix(j0, j1, p.g - g);
+    float tone1 = textureLod(LUTS_raw, uv + vec2(slice_step, 0.0), 0.0).x;
+    return LUTS_mul * mix(tone0, tone1, p.g - g);
 }
 
-// Project the four source texels before averaging Jhk. Mixing RGB first
+// Project the four source texels before averaging tone. Mixing RGB first
 // can introduce a false lightness edge between equally bright colors.
-float source_texel_jhk(ivec2 texel) {
+float source_texel_tone(ivec2 texel) {
     vec3 rgb = HOOKED_mul * texelFetch(HOOKED_raw, texel, 0).rgb;
-    return sample_guide_jhk(guide_rgb_to_lut_coordinates(rgb * exposure_scale));
+    return sample_forward_tone(encode_guide_coordinates(rgb * exposure_scale));
 }
 
 float sample_guide_lightness(vec2 uv) {
@@ -4414,10 +4441,10 @@ float sample_guide_lightness(vec2 uv) {
     ivec2 upper = clamp(base + 1, ivec2(0), last);
     vec2 weight = fract(position);
     float top = mix(
-        source_texel_jhk(lower), source_texel_jhk(ivec2(upper.x, lower.y)), weight.x
+        source_texel_tone(lower), source_texel_tone(ivec2(upper.x, lower.y)), weight.x
     );
     float bottom = mix(
-        source_texel_jhk(ivec2(lower.x, upper.y)), source_texel_jhk(upper), weight.x
+        source_texel_tone(ivec2(lower.x, upper.y)), source_texel_tone(upper), weight.x
     );
     return mix(top, bottom, weight.y);
 }
@@ -4427,8 +4454,8 @@ void hook() {
     if (any(greaterThanEqual(pixel, imageSize(out_image)))) {
         return;
     }
-    float j = sample_guide_lightness(HOOKED_pos);
-    imageStore(out_image, pixel, vec4(j, 0.0, 0.0, 1.0));
+    float tone = sample_guide_lightness(HOOKED_pos);
+    imageStore(out_image, pixel, vec4(tone, 0.0, 0.0, 1.0));
 }
 
 //!HOOK OUTPUT
@@ -4442,7 +4469,7 @@ void hook() {
 //!COMPUTE 16 16
 //!DESC tone mapping (astra, highlight detail guide)
 
-// DETAIL stores center Jhk in R and the signed detail band in G.
+// DETAIL stores center tone in R and the signed detail band in G.
 float guide_lightness(ivec2 pixel) {
     return HIGHLIGHT_LIGHTNESS_mul * texelFetch(HIGHLIGHT_LIGHTNESS_raw, pixel, 0).x;
 }
@@ -4472,7 +4499,7 @@ void hook() {
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
     for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += 256u) {
         ivec2 p = origin + ivec2(i % uint(DETAIL_TILE), i / uint(DETAIL_TILE));
-        // -1 is outside the range kernel of every valid Jhk. A pair with
+        // -1 is outside the range kernel of every valid tone. A pair with
         // a missing neighbor then has zero weight in both sums.
         bool inside = all(lessThan(uvec2(p), uvec2(size)));
         guide_tile[i] = inside ? guide_lightness(p) : -1.0;
@@ -4483,16 +4510,16 @@ void hook() {
 
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + DETAIL_RADIUS;
     int i = local.y * DETAIL_TILE + local.x;
-    float j = guide_tile[i];
+    float tone = guide_tile[i];
     // The earliest recovery knee is 0.5 of output white. At that knee
     // sample_highlight_band reaches down to 0.5 - 0.12 * 1.5 = 0.32 of
-    // white. Its lower bound rises with Jhk, so 0.25 leaves room for
+    // white. Its lower bound rises with tone, so 0.25 leaves room for
     // half-float rounding of the guide.
-    if (j < 0.25 * output_max_tone) {
-        imageStore(out_image, p, vec4(j, 0.0, 0.0, 1.0));
+    if (tone < 0.25 * output_max_tone) {
+        imageStore(out_image, p, vec4(tone, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_tone + j), 1e-5);
+    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4509,7 +4536,7 @@ void hook() {
                             inv_range, band, total);
         }
     }
-    imageStore(out_image, p, vec4(j, band / total, 0.0, 1.0));
+    imageStore(out_image, p, vec4(tone, band / total, 0.0, 1.0));
 }
 
 //!HOOK OUTPUT
@@ -4528,21 +4555,27 @@ const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
 const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
 const int CURVE_SIZE = curve_display_values.length();
-const int RGB_TO_LAB_LUT = 0;
-const int LAB_TO_RGB_LUT = 1;
+const int FORWARD_LUT = 0;
+const int REVERSE_LUT = 1;
 
 const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
-// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// The signed chroma shaper concentrates both chroma ratio axes near
 // neutral. The limits bound the two representable ratios independently.
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
+
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
 
 // SMPTE ST 2084 (PQ), converting absolute luminance in nit to code values.
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -4583,15 +4616,15 @@ vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
 }
 
 ivec2 forward_atlas_texel(ivec3 texel) {
-    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, RGB_TO_LAB_ROW + texel.z);
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, FORWARD_LUT_ROW + texel.z);
 }
 
 ivec2 reverse_atlas_texel(ivec3 texel) {
-    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, LAB_TO_RGB_ROW + texel.x);
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
 }
 
 vec3 fetch_lut3d_raw(int lut, ivec3 texel) {
-    ivec2 position = lut == RGB_TO_LAB_LUT
+    ivec2 position = lut == FORWARD_LUT
         ? forward_atlas_texel(texel) : reverse_atlas_texel(texel);
     return texelFetch(LUTS_raw, position, 0).rgb;
 }
@@ -4630,7 +4663,7 @@ ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
 }
 
 vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
-    ivec3 last_texel = lut == RGB_TO_LAB_LUT
+    ivec3 last_texel = lut == FORWARD_LUT
         ? ivec3(FORWARD_LUT_LAST)
         : ivec3(
             REVERSE_LIGHTNESS_LUT_LAST,
@@ -4664,11 +4697,18 @@ vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
 }
 
 // Rational signed shaper mapping [-limit, limit] to [0, 1], with additional
-// precision around zero where most a/b values are concentrated.
+// precision near the neutral axis.
 float encode_signed_coordinate(float value, float limit) {
-    float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
+    float maximum_magnitude = limit / (limit + CHROMA_RATIO_SCALE);
+    float signed_magnitude = value / (abs(value) + CHROMA_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
+}
+
+vec2 encode_chroma_coordinates(vec2 ratio) {
+    return vec2(
+        encode_signed_coordinate(ratio.x, CHROMA_X_LIMIT),
+        encode_signed_coordinate(ratio.y, CHROMA_Y_LIMIT)
+    );
 }
 
 float encode_output_lightness(float lightness) {
@@ -4676,33 +4716,33 @@ float encode_output_lightness(float lightness) {
     return clamp((lightness - output_min_tone) / range, 0.0, 1.0);
 }
 
-vec3 RGB_to_lut_coordinates(vec3 exposed_rgb) {
+vec3 encode_forward_coordinates(vec3 exposed_rgb) {
     vec3 bounded_rgb;
     return pq_eotf_inv(relative_to_absolute_rgb(exposed_rgb, bounded_rgb));
 }
 
-vec3 LAB_to_lut_coordinates(vec3 lab) {
-    float L = max(lab.x, 0.0);
-    vec2 chroma_ratio = lab.yz / max(L, 1e-6);
-    return vec3(
-        encode_output_lightness(L),
-        encode_signed_coordinate(chroma_ratio.x, A_RATIO_LIMIT),
-        encode_signed_coordinate(chroma_ratio.y, B_RATIO_LIMIT)
-    );
+float safe_chroma_unit(float tone) {
+    return max(chroma_unit(tone), 1e-6);
 }
 
-vec3 RGB_to_LAB(vec3 rgb) {
-    vec3 coordinates = RGB_to_lut_coordinates(rgb);
-    return sample_lut_tetrahedral(coordinates, RGB_TO_LAB_LUT);
+vec3 encode_reverse_coordinates(vec3 tone_color) {
+    float tone = max(tone_color.x, 0.0);
+    vec2 ratio = tone_color.yz / safe_chroma_unit(tone);
+    return vec3(encode_output_lightness(tone), encode_chroma_coordinates(ratio));
+}
+
+vec3 sample_forward_lut(vec3 rgb) {
+    vec3 coordinates = encode_forward_coordinates(rgb);
+    return sample_lut_tetrahedral(coordinates, FORWARD_LUT);
 }
 
 vec3 apply_exposure(vec3 rgb) {
     return rgb * exposure_scale;
 }
 
-vec3 LAB_to_RGB(vec3 lab) {
-    vec3 coordinates = LAB_to_lut_coordinates(lab);
-    return sample_lut_tetrahedral(coordinates, LAB_TO_RGB_LUT);
+vec3 sample_reverse_lut(vec3 tone_color) {
+    vec3 coordinates = encode_reverse_coordinates(tone_color);
+    return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
 }
 
 float sample_tone_curve_lut(float x) {
@@ -4780,12 +4820,12 @@ float chroma_correction_contrast(float bias, float lightness) {
     return exp2(bias * weight);
 }
 
-bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
+bool chroma_correction_is_valid(vec2 chroma, float lightness, vec3 rgb) {
     // Reject coordinates that would be silently clipped by the LUT shapers.
-    // Otherwise independent a/b clipping could change the hue of the result.
-    vec2 ratio_limit = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT) *
-                       max(lightness, 1e-6);
-    if (any(greaterThan(abs(ab), ratio_limit))) {
+    // Clipping components independently can change hue.
+    vec2 ratio_limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) *
+                       safe_chroma_unit(lightness);
+    if (any(greaterThan(abs(chroma), ratio_limit))) {
         return false;
     }
 
@@ -4794,59 +4834,63 @@ bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
     return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
 }
 
-float sample_chroma_boundary(vec2 ab, float lightness) {
-    float hue = fract(atan(ab.y, ab.x) / TAU + 1.0);
+float boundary_hue(vec2 chroma) {
+    return fract(atan(chroma.y, chroma.x) / TAU + 1.0);
+}
+
+float sample_chroma_boundary(vec2 chroma, float lightness) {
+    float hue = boundary_hue(chroma);
     ivec2 last_texel = ivec2(BOUNDARY_HUE_INTERVALS, BOUNDARY_LIGHTNESS_INTERVALS);
     vec2 position = vec2(hue, encode_output_lightness(lightness)) * vec2(last_texel);
     // The duplicated hue-zero column preserves interpolation across the seam.
     vec2 coordinates = (position + 0.5) / CHROMA_BOUNDARY_size;
     float ratio = CHROMA_BOUNDARY_mul *
                   textureLod(CHROMA_BOUNDARY_raw, coordinates, 0.0).x;
-    // Match LAB_to_lut_coordinates even if the Jhk lookup clamps at an end.
-    return max(ratio, 0.0) * max(lightness, 1e-6);
+    // Match encode_reverse_coordinates even when the lookup clamps tone.
+    return max(ratio, 0.0) * safe_chroma_unit(lightness);
 }
 
-vec2 chroma_correction_gamut(vec2 ab, float lightness) {
-    if (lightness <= 0.0) {
+vec2 chroma_correction_gamut(vec2 chroma, float lightness) {
+    if (chroma_unit(lightness) <= 0.0) {
         return vec2(0.0);
     }
-    if (all(equal(ab, vec2(0.0)))) {
-        return ab;
+    if (all(equal(chroma, vec2(0.0)))) {
+        return chroma;
     }
 
     // Start the rational soft knee at 80% of the interpolated chroma limit.
     // The mapped chroma approaches that limit as the input increases.
     const float knee = 0.8;
-    float chroma = length(ab);
-    float limit = sample_chroma_boundary(ab, lightness);
+    float magnitude = length(chroma);
+    float limit = sample_chroma_boundary(chroma, lightness);
     float knee_chroma = knee * limit;
-    if (chroma <= knee_chroma) {
-        return ab;
+    if (magnitude <= knee_chroma) {
+        return chroma;
     }
     float span = limit - knee_chroma;
-    float excess = chroma - knee_chroma;
+    float excess = magnitude - knee_chroma;
     float mapped_chroma = knee_chroma + span * excess / (span + excess);
-    return ab * (mapped_chroma / chroma);
+    return chroma * (mapped_chroma / magnitude);
 }
 
-vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
-    if (chroma_correction_is_valid(lab.yz, lab.x, rgb)) {
+vec3 recover_gamut_rgb(vec3 tone_color, vec3 rgb) {
+    if (chroma_correction_is_valid(tone_color.yz, tone_color.x, rgb)) {
         return rgb;
     }
 
     // If the mapped RGB or chroma coordinates fail validation, test
     // smaller chroma at the same lightness and hue. Keep each passing RGB
     // so returning the last accepted candidate needs no extra LUT lookup.
-    vec3 neutral = LAB_to_RGB(vec3(lab.x, 0.0, 0.0));
-    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), lab.x, neutral)
+    vec3 neutral = sample_reverse_lut(vec3(tone_color.x, 0.0, 0.0));
+    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), tone_color.x, neutral)
         ? neutral : vec3(0.0);
     float lower_scale = 0.0;
     float upper_scale = 1.0;
     for (int iteration = 0; iteration < 12; iteration++) {
         float middle_scale = 0.5 * (lower_scale + upper_scale);
-        vec2 candidate_ab = lab.yz * middle_scale;
-        vec3 candidate_rgb = LAB_to_RGB(vec3(lab.x, candidate_ab));
-        if (chroma_correction_is_valid(candidate_ab, lab.x, candidate_rgb)) {
+        vec2 candidate_chroma = tone_color.yz * middle_scale;
+        vec3 candidate_rgb = sample_reverse_lut(vec3(tone_color.x, candidate_chroma));
+        if (chroma_correction_is_valid(candidate_chroma, tone_color.x, candidate_rgb)) {
             lower_scale = middle_scale;
             valid_rgb = candidate_rgb;
         } else {
@@ -4865,28 +4909,28 @@ vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
 // [A Colour Appearance Model based on Jzazbz Colour Space](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
 // [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
-vec2 chroma_correction(vec2 ab, float l1, float l2) {
-    float ratio_min = min(l1, l2) / max(max(l1, l2), 1e-6);
+vec2 chroma_correction(vec2 chroma, float input_tone, float mapped_tone) {
+    float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
     float ratio_safe = max(ratio_scaled, 0.0);
-    float contrast_gain = chroma_correction_contrast(contrast_bias, l1);
+    float contrast_gain = chroma_correction_contrast(contrast_bias, input_tone);
     float attenuation = chroma_correction_attenuation(
         ratio_safe,
         chroma_correction_rate,
         chroma_correction_threshold
     );
-    return chroma_correction_gamut(ab * contrast_gain * attenuation, l2);
+    return chroma_correction_gamut(chroma * contrast_gain * attenuation, mapped_tone);
 }
 
-float highlight_detail_weight(float j) {
+float highlight_detail_weight(float tone) {
     float knee = mix(0.5 * output_max_tone, output_max_tone, highlight_weight);
-    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_tone, 1e-5), j);
+    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_tone, 1e-5), tone);
     return detail_recovery * shoulder;
 }
 
 const float DETAIL_RANGE_SCALE = 0.12;
 
-float sample_highlight_band(float j) {
+float sample_highlight_band(float tone) {
     // Joint bilinear upsampling. A thin feature without a matching guide
     // sample gets proportionally less correction. Gather order is 01,11,10,00.
     vec2 position = DETAIL_pos * DETAIL_size - 0.5;
@@ -4898,25 +4942,25 @@ float sample_highlight_band(float j) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - j) / max(DETAIL_RANGE_SCALE * (output_max_tone + j), 1e-5);
+    vec4 distance = (guide - tone) / max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
 
-float recover_highlight_lightness(float j, float mapped, float weight) {
-    float detail = sample_highlight_band(j);
-    float floor_j = max(0.004 * output_max_tone, 1e-6);
-    if (abs(detail) <= floor_j) {
+float recover_highlight_lightness(float tone, float mapped, float weight) {
+    float detail = sample_highlight_band(tone);
+    float detail_floor = max(0.004 * output_max_tone, 1e-6);
+    if (abs(detail) <= detail_floor) {
         return mapped;
     }
-    float mapped_base = sample_tone_curve_lut(j - detail);
+    float mapped_base = sample_tone_curve_lut(tone - detail);
 
-    // Compare actual secants on the displayed curve in Jhk. Respect a
+    // Compare actual secants on the displayed curve in tone units. Respect a
     // deliberately softened midtone slope and fade out sub-texture variation.
     float mapped_band = sign(detail) * (mapped - mapped_base);
     float target = abs(detail) * min(exp2(contrast_bias), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
-    float signal = smoothstep(floor_j, 3.0 * floor_j, abs(detail));
+    float signal = smoothstep(detail_floor, 3.0 * detail_floor, abs(detail));
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
@@ -4924,25 +4968,25 @@ float recover_highlight_lightness(float j, float mapped, float weight) {
     return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
-vec3 tone_mapping(vec3 lab) {
-    float l2 = sample_tone_curve_lut(lab.x);
+vec3 tone_mapping(vec3 tone_color) {
+    float mapped_tone = sample_tone_curve_lut(tone_color.x);
     if (detail_recovery > 0.0) {
-        float weight = highlight_detail_weight(lab.x);
+        float weight = highlight_detail_weight(tone_color.x);
         if (weight > 0.0) {
-            l2 = recover_highlight_lightness(lab.x, l2, weight);
+            mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight);
         }
     }
-    vec2 ab2 = chroma_correction(lab.yz, lab.x, l2);
-    return vec3(l2, ab2);
+    vec2 mapped_chroma = chroma_correction(tone_color.yz, tone_color.x, mapped_tone);
+    return vec3(mapped_tone, mapped_chroma);
 }
 
 vec4 hook() {
     vec4 color = HOOKED_tex(HOOKED_pos);
     vec3 exposed_rgb = apply_exposure(color.rgb);
-    vec3 input_lab = RGB_to_LAB(exposed_rgb);
-    vec3 mapped_lab = tone_mapping(input_lab);
-    vec3 relative_rgb = LAB_to_RGB(mapped_lab);
-    color.rgb = recover_gamut_rgb(mapped_lab, relative_rgb);
+    vec3 input_color = sample_forward_lut(exposed_rgb);
+    vec3 mapped_color = tone_mapping(input_color);
+    vec3 relative_rgb = sample_reverse_lut(mapped_color);
+    color.rgb = recover_gamut_rgb(mapped_color, relative_rgb);
     return color;
 }
 
@@ -4995,7 +5039,7 @@ const float PREVIEW_CUT_MARKER_INSET = SCALE;
 const uint PREVIEW_VECTORSCOPE_SIZE = 96u;
 const float PREVIEW_VECTORSCOPE_DENSITY_REFERENCE_SIZE = 128.0;
 const float PREVIEW_VECTORSCOPE_EXTENT = 256.0;
-const float PREVIEW_VECTORSCOPE_AB_RANGE = 0.36;
+const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float PREVIEW_VECTORSCOPE_COLOR_SCALE = 65535.0;
 
 const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
@@ -5314,11 +5358,22 @@ float cross_2d(vec2 a, vec2 b) {
     return a.x * b.y - a.y * b.x;
 }
 
+// Profiles without a calibrated reference can omit the overlay.
+bool profile_skin_reference(out vec2 hue_range, out vec2 radius_range) {
+    hue_range = radians(BT2525_SKIN_HUE_RANGE);
+    radius_range = BT2525_SKIN_SATURATION_RANGE *
+                   BT2525_HLG_MAX_PRIMARY_CHROMA /
+                   VECTORSCOPE_CHROMA_RANGE;
+    return true;
+}
+
 void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float dash) {
-    vec2 hue_range = radians(BT2525_SKIN_HUE_RANGE);
-    vec2 radius_range = BT2525_SKIN_SATURATION_RANGE *
-                        BT2525_HLG_MAX_PRIMARY_CHROMA /
-                        PREVIEW_VECTORSCOPE_AB_RANGE;
+    vec2 hue_range, radius_range;
+    if (!profile_skin_reference(hue_range, radius_range)) {
+        fill = 0.0;
+        dash = 0.0;
+        return;
+    }
     vec2 low_hue = vec2(cos(hue_range.x), sin(hue_range.x));
     vec2 high_hue = vec2(cos(hue_range.y), sin(hue_range.y));
     float radius = length(plane);
