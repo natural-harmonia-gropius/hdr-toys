@@ -240,6 +240,7 @@
 //!VAR uint dsm_spatial_level
 //!VAR uint dsm_last_pts
 //!VAR float dsm_accepted_age
+//!VAR vec4 dsm_last_observation
 //!STORAGE
 
 //!BUFFER SCENE_RESPONSE
@@ -269,6 +270,7 @@
 //!VAR uint curve_temporal_action
 //!VAR uint curve_temporal_pts
 //!VAR uint curve_temporal_valid
+//!VAR vec2 curve_temporal_endpoints
 //!STORAGE
 
 //!BUFFER METADATA
@@ -734,9 +736,11 @@ TemporalStep evaluate_temporal_step(
 void update_active_region(FrameContext frame, uvec2 size, uvec4 candidate, uint role) {
     TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, 0.5, 1e-6);
     bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
+    uint packed_candidate = pack_margins(candidate);
+    bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
     bool history_restarted = step.event == TIME_INITIAL || step.event == TIME_INVALID ||
-                             step.event == TIME_REVERSE || role != region_for_output ||
-                             size != uvec2(region_width, region_height);
+                             step.event == TIME_REVERSE || replaced ||
+                             role != region_for_output || size != uvec2(region_width, region_height);
     if (history_restarted) {
         region_interval = 0.0;
     } else if (pts_advanced) {
@@ -752,7 +756,6 @@ void update_active_region(FrameContext frame, uvec2 size, uvec4 candidate, uint 
         region_since = frame.pts;
     }
     uint previous = region_accepted;
-    uint packed_candidate = pack_margins(candidate);
     bool candidate_changed = packed_candidate != region_candidate;
     if (candidate_changed) {
         region_candidate = packed_candidate;
@@ -1803,18 +1806,20 @@ void dsm_prepare(FrameContext frame) {
     TemporalStep step = evaluate_temporal_step(
         frame, dsm_valid > 0u, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP, DSM_PTS_EPSILON
     );
-    if (step.event == TIME_REPEAT) {
-        return;
-    }
-    dsm_clear_response(frame);
-
     // BIND supplies the current histogram even when only preview requests it.
     // The metadata pass invalidates history when this pass is skipped.
     if (metered_histogram_count == 0u || !dsm_finite(metered_histogram_average) ||
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
+        dsm_clear_response(frame);
         return;
     }
     dsm_z = dsm_observation();
+    // Replacing a paused clip can reuse both its PTS and the storage buffers.
+    // Only an identical observation can replay the latched response.
+    if (step.event == TIME_REPEAT && all(equal(dsm_z, dsm_last_observation))) {
+        return;
+    }
+    dsm_clear_response(frame);
     dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
         vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
         dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
@@ -2063,6 +2068,7 @@ void hook() {
         dsm_bank = 1u - dsm_read_bank;
         dsm_count = dsm_next_count;
         dsm_last_pts = scene_observation_pts;
+        dsm_last_observation = dsm_z;
         dsm_valid = 1u;
         scene_observation_valid = 1u;
     }
@@ -2640,7 +2646,7 @@ OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured
     if (!current) {
         return OutputSceneResponse(false, false, 0.0, 0.0);
     }
-    // Events stay latched for redraws; exposure/curve consume each PTS once.
+    // Redraws of the same observation reuse its latched response.
     float weight = finite_float(scene_fast_strength)
         ? clamp(scene_fast_strength, 0.0, 1.0) : 0.0;
     float log_bayes = finite_float(scene_change_log_bayes) ? scene_change_log_bayes : 0.0;
@@ -2653,13 +2659,16 @@ const uint HISTORY_UPDATE = 2u;
 const uint HISTORY_BYPASS = 3u;
 const uint HISTORY_DIRECT = 4u;
 
-// The exposure integrator and the curve use independent clocks. A redraw
-// holds each decision, including the one latched on a confirmed cut.
-uint output_history_action(TemporalStep step, bool direct, bool bypass, bool hard_cut) {
+// Each owner checks its inputs against its own clock. Reusing a timestamp
+// with a new target requires a fresh baseline. Actual redraws keep the
+// decision latched on the original frame, including a confirmed cut.
+uint output_history_action(
+    TemporalStep step, bool same_input, bool direct, bool bypass, bool hard_cut
+) {
     if (direct || step.event == TIME_INVALID) return HISTORY_DIRECT;
     if (bypass) return HISTORY_BYPASS;
     if (temporal_stable_duration <= 0.0) return HISTORY_RESET;
-    if (step.event == TIME_REPEAT) return HISTORY_HOLD;
+    if (step.event == TIME_REPEAT) return same_input ? HISTORY_HOLD : HISTORY_RESET;
     if (step.event != TIME_ADVANCE || hard_cut) return HISTORY_RESET;
     return HISTORY_UPDATE;
 }
@@ -2677,7 +2686,7 @@ ExposureDecision protect_auto_exposure(
     if (step.action == HISTORY_RESET) {
         exposure_previous_target = step.filtered_ev;
     }
-    // A repeated PTS must consume the same decision. The pre-step state is
+    // A redraw must consume the same decision. The pre-step state is
     // gone after the first dispatch updated the filter, so latch the result.
     if (exposure_protection_valid > 0u && step.action == HISTORY_HOLD) {
         bool protected_frame = exposure_protection_run > 0u;
@@ -2788,7 +2797,9 @@ ExposureFilterStep stabilize_auto_exposure(
         frame, valid, uintBitsToFloat(exposure_temporal_pts),
         temporal_stable_duration, EXPOSURE_PTS_EPSILON
     );
-    uint action = output_history_action(step, direct, false, scene.hard_cut);
+    uint action = output_history_action(
+        step, target == exposure_previous_target, direct, false, scene.hard_cut
+    );
     if (action == HISTORY_DIRECT) {
         exposure_temporal_valid = 0u;
         return ExposureFilterStep(target, target, action);
@@ -2813,8 +2824,14 @@ ExposureFilterStep stabilize_auto_exposure(
     return ExposureFilterStep(exposure_temporal_ev, previous_ev, HISTORY_UPDATE);
 }
 
-void record_curve_temporal_pts(FrameContext frame) {
+struct ExposedPQRange {
+    float black;
+    float peak_rgb;
+};
+
+void record_curve_history(FrameContext frame, vec2 endpoints) {
     curve_temporal_pts = floatBitsToUint(frame.pts);
+    curve_temporal_endpoints = endpoints;
     curve_temporal_valid = 1u;
 }
 
@@ -2873,14 +2890,19 @@ struct CurvePolicy {
 };
 
 CurvePolicy update_curve_history(
-    FrameContext frame, bool direct, bool reset, bool protected_frame, OutputSceneResponse scene
+    FrameContext frame, ExposedPQRange range, bool direct, bool reset,
+    bool protected_frame, OutputSceneResponse scene
 ) {
     if (reset) curve_temporal_valid = 0u;
     TemporalStep step = evaluate_temporal_step(
         frame, curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
         temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
     );
-    uint action = output_history_action(step, direct, protected_frame, scene.hard_cut);
+    vec2 endpoints = vec2(range.black, range.peak_rgb);
+    bool same_input = all(equal(endpoints, curve_temporal_endpoints));
+    uint action = output_history_action(
+        step, same_input, direct, protected_frame, scene.hard_cut
+    );
     if (action == HISTORY_DIRECT) {
         // Authored curves and invalid clocks leave no measured baseline.
         curve_temporal_valid = 0u;
@@ -2890,7 +2912,7 @@ CurvePolicy update_curve_history(
         // A flash displays its target but preserves the samples and clock.
         return CurvePolicy(action, 0.0);
     }
-    record_curve_temporal_pts(frame);
+    record_curve_history(frame, endpoints);
     if (action == HISTORY_RESET) return CurvePolicy(action, 1.0);
 
     // One coefficient preserves monotonicity across the entire LUT.
@@ -2904,11 +2926,6 @@ float apply_exposure_to_pq(float value, float scale) {
     // Apply exposure in nits, cap at the PQ peak, and preserve the zero sentinel.
     return metadata_nits_to_pq(pq_eotf(value) * scale);
 }
-
-struct ExposedPQRange {
-    float black;
-    float peak_rgb;
-};
 
 ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float scale) {
     if (scale == 1.0) {
@@ -3069,7 +3086,8 @@ void update_metering_metadata() {
     ExposureDecision decision = update_exposure_history(frame, target, reset.exposure, scene);
     ExposureResult exposure = finalize_exposure(metrics, target, decision);
     CurvePolicy curve = update_curve_history(
-        frame, has_authored_curve_input(metrics, exposure), reset.curve, exposure.protected_frame, scene
+        frame, exposure.endpoints, has_authored_curve_input(metrics, exposure),
+        reset.curve, exposure.protected_frame, scene
     );
 
     publish_output_state(exposure, curve);
