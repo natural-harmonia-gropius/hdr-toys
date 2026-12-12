@@ -204,6 +204,10 @@
 //!VAR float metered_matrix_blend
 //!VAR uint metered_region_changed
 //!VAR uint metered_active_margins
+//!VAR uint metered_use_average
+//!VAR uint metered_collect_matrix
+//!VAR uint metered_scene_matrix
+//!VAR uint metered_show_matrix
 //!STORAGE
 
 //!BUFFER METERING_HISTOGRAM
@@ -220,8 +224,9 @@
 //!VAR float region_since
 //!VAR float region_pts
 //!VAR float region_interval
+//!VAR uint region_map_ready
 //!STORAGE
-000000000000000000000000000000000000000000000000000000000000000000000000
+00000000000000000000000000000000000000000000000000000000000000000000000000000000
 
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
@@ -231,7 +236,8 @@
 //!VAR uint dsm_bank
 //!VAR uint dsm_count
 //!VAR uint dsm_valid
-//!VAR uint dsm_for_output
+//!VAR uint dsm_matrix_observed
+//!VAR uint dsm_spatial_level
 //!VAR uint dsm_last_pts
 //!VAR float dsm_accepted_age
 //!STORAGE
@@ -676,8 +682,21 @@ bool measured_metering_enabled() {
            (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
 }
 
-void update_active_region(uvec4 candidate) {
-    uint role = measured_metering_enabled() ? 1u : 0u;
+// The map can exist only for diagnostics. Decide once which consumers may
+// use this observation. The unconditional metadata pass consumes the ready
+// flag even on repeated PTS draws, so a skipped map never exposes stale data.
+void publish_metering_policy(bool for_output) {
+    bool full = enable_metering > 1u;
+    bool preview = preview_metering > 0u;
+    bool scene_matrix = full && (!for_output || auto_exposure_anchor > 0.0);
+    metered_use_average = uint(for_output && full);
+    metered_show_matrix = uint(preview && full);
+    metered_collect_matrix = uint(scene_matrix || (preview && full));
+    metered_scene_matrix = uint(scene_matrix);
+    region_map_ready = 1u;
+}
+
+void update_active_region(uvec4 candidate, uint role) {
     uvec2 size = uvec2(HOOKED_size);
     const float pts_epsilon = 1e-6;
     bool finite_pts = !isnan(PTS) && !isinf(PTS);
@@ -734,7 +753,9 @@ void hook() {
     }
     uvec4 candidate = detect_border_margins(lane);
     if (lane == 0u) {
-        update_active_region(candidate);
+        bool for_output = measured_metering_enabled();
+        publish_metering_policy(for_output);
+        update_active_region(candidate, uint(for_output));
         metered_max_rgb = 0u;
     }
 }
@@ -1113,10 +1134,11 @@ void hook() {
     clear_zone_histogram(tid);
     barrier();
 
-    accumulate_workgroup_peak(maxima);
     uvec4 bounds = active_zone_bounds(metered_active_margins);
     bool keep_zone = metering_zone_inside_bounds(gl_WorkGroupID.xy, bounds);
     if (keep_zone) {
+        // The RGB white point and intensity statistics cover the same picture.
+        accumulate_workgroup_peak(maxima);
         accumulate_workgroup_histogram(intensities);
         vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) /
                              MATRIX_METERING_SIZE;
@@ -1317,9 +1339,7 @@ float matrix_difference_confidence(float difference) {
 }
 
 vec2 matrix_zone_partial(uint index, float reference_average) {
-    bool enabled = enable_metering > 1u &&
-                   (auto_exposure_anchor > 0.0 || preview_metering > 0u);
-    if (!enabled || index >= MATRIX_ZONE_COUNT) {
+    if (metered_collect_matrix == 0u || index >= MATRIX_ZONE_COUNT) {
         return vec2(0.0);
     }
 
@@ -1528,7 +1548,7 @@ void reduce_histogram_average(
 void refine_average_with_matrix(uint tid) {
     // All invocations must participate in the shared-memory barriers.
     vec2 partial = matrix_zone_partial(tid, histogram_average);
-    if (preview_metering > 0u && tid < MATRIX_ZONE_COUNT) {
+    if (metered_show_matrix > 0u && tid < MATRIX_ZONE_COUNT) {
         // Publish weights separately; zone spreads remain read-only in this pass.
         metered_zone_preview_weight[tid] = partial.y;
     }
@@ -1639,20 +1659,12 @@ void dsm_clear_response() {
     scene_observation_pts = floatBitsToUint(PTS);
 }
 
-bool measured_metering_enabled() {
-    bool has_pq_peak = max_pq_y > 0.0;
-    bool has_scene_peak = scene_max_r > 0.0 || scene_max_g > 0.0 ||
-                          scene_max_b > 0.0;
-    return enable_metering > 0 &&
-           (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
-}
-
-vec4 dsm_observation(uint role) {
+vec4 dsm_observation() {
     // Recover the 10-bit histogram bins from their 12-bit PQ centers.
     uint p50 = metered_median_i >> 2u;
     uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
-    bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
+    bool matrix_valid = metered_scene_matrix > 0u &&
                         metered_matrix_blend > 0.0 &&
                         dsm_finite(metered_matrix_average) &&
                         metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
@@ -1679,13 +1691,15 @@ void dsm_prepare() {
         dsm_clear_response();
         return;
     }
-    // A diagnostic-only observation must not seed the next measured frame.
-    // Check role and region continuity before reusing a decision at the same PTS.
-    uint role = measured_metering_enabled() ? 1u : 0u;
-    if (dsm_for_output != role || metered_region_changed > 0u) {
+    // Region changes include a switch between diagnostic and output roles.
+    // A new observation model must not inherit a posterior built from
+    // imputed matrix values, different spatial filtering or a different crop.
+    if (metered_region_changed > 0u || dsm_matrix_observed != metered_scene_matrix ||
+        dsm_spatial_level != uint(spatial_stable_level)) {
         dsm_valid = 0u;
     }
-    dsm_for_output = role;
+    dsm_matrix_observed = metered_scene_matrix;
+    dsm_spatial_level = uint(spatial_stable_level);
     if (dsm_valid > 0u &&
         abs(PTS - uintBitsToFloat(dsm_last_pts)) <= DSM_PTS_EPSILON) {
         return;
@@ -1699,7 +1713,7 @@ void dsm_prepare() {
         metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
         return;
     }
-    dsm_z = dsm_observation(role);
+    dsm_z = dsm_observation();
     dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
         vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
         dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
@@ -2156,14 +2170,6 @@ void normalize_metering_metrics(inout ResolvedMetering metrics) {
     metrics.diffuse_white = clamp_measured(metrics.diffuse_white, metrics.median, high);
 }
 
-bool measured_metering_enabled() {
-    bool has_pq_peak = max_pq_y > 0.0;
-    bool has_scene_peak = scene_max_r > 0.0 || scene_max_g > 0.0 ||
-                          scene_max_b > 0.0;
-    return enable_metering > 0 &&
-           (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
-}
-
 // mpv's gpu-next supplies static and dynamic HDR metadata as shader parameters.
 // [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
 Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
@@ -2189,12 +2195,40 @@ Metric metadata_average() {
     return Metric(0.0, SOURCE_NONE);
 }
 
+// Decode the storage representation only for a current output observation.
+// All intensities here are normalized PQ, before source selection and bounds.
+struct MeteringObservation {
+    bool use_average;
+    float maximum;
+    float max_rgb;
+    float minimum;
+    float average;
+    float histogram_average;
+    float matrix_average;
+    float matrix_weight;
+    float median;
+    float diffuse_white;
+};
+
+MeteringObservation read_metering_observation() {
+    return MeteringObservation(
+        metered_use_average > 0u, to_float(metered_max_i),
+        uintBitsToFloat(metered_max_rgb), to_float(metered_min_i),
+        to_float(metered_avg_i), sanitize_metadata_pq(metered_histogram_average),
+        sanitize_metadata_pq(metered_matrix_average),
+        sanitize_bounded(metered_matrix_blend, 0.0, 1.0),
+        to_float(metered_median_i), to_float(metered_diffuse_white_i)
+    );
+}
+
 ResolvedMetering resolve_metering_metrics(bool use_measured) {
     ResolvedMetering metrics;
+    MeteringObservation observation;
     if (use_measured) {
-        metrics.maximum = Metric(to_float(metered_max_i), SOURCE_MEASURED);
-        metrics.max_rgb = Metric(uintBitsToFloat(metered_max_rgb), SOURCE_MEASURED);
-        metrics.minimum = Metric(to_float(metered_min_i), SOURCE_MEASURED);
+        observation = read_metering_observation();
+        metrics.maximum = Metric(observation.maximum, SOURCE_MEASURED);
+        metrics.max_rgb = Metric(observation.max_rgb, SOURCE_MEASURED);
+        metrics.minimum = Metric(observation.minimum, SOURCE_MEASURED);
     } else {
         vec3 scene_rgb = sanitize_metadata_nits(vec3(scene_max_r, scene_max_g, scene_max_b));
         bool has_scene_peak = any(greaterThan(scene_rgb, vec3(0.0)));
@@ -2212,14 +2246,14 @@ ResolvedMetering resolve_metering_metrics(bool use_measured) {
         );
     }
 
-    if (use_measured && enable_metering > 1u) {
-        float average = to_float(metered_avg_i);
-        metrics.average = Metric(average, average > 0.0 ? SOURCE_MEASURED : SOURCE_NONE);
-        metrics.histogram_average = sanitize_metadata_pq(metered_histogram_average);
-        metrics.matrix_average = sanitize_metadata_pq(metered_matrix_average);
-        metrics.matrix_weight = sanitize_bounded(metered_matrix_blend, 0.0, 1.0);
-        metrics.median = to_float(metered_median_i);
-        metrics.diffuse_white = to_float(metered_diffuse_white_i);
+    if (use_measured && observation.use_average) {
+        metrics.average = Metric(observation.average,
+            observation.average > 0.0 ? SOURCE_MEASURED : SOURCE_NONE);
+        metrics.histogram_average = observation.histogram_average;
+        metrics.matrix_average = observation.matrix_average;
+        metrics.matrix_weight = observation.matrix_weight;
+        metrics.median = observation.median;
+        metrics.diffuse_white = observation.diffuse_white;
     } else {
         // Level 1 can use measured endpoints with a metadata average.
         metrics.average = metadata_average();
@@ -2875,9 +2909,11 @@ void publish_output_lightness_range() {
 void update_metering_metadata() {
     synchronize_output_controls();
     bool temporal = temporal_stable_duration > 0.0;
-    // Preview can request measurements independently of the output source.
-    bool measured = measured_metering_enabled();
-    invalidate_inactive_metering_history(measured || preview_metering > 0u, temporal);
+    // REGION_HISTORY starts zeroed, including the first frame without a map.
+    bool map_ready = region_map_ready > 0u;
+    region_map_ready = 0u;
+    bool measured = map_ready && region_for_output > 0u;
+    invalidate_inactive_metering_history(map_ready, temporal);
     OutputSceneResponse scene = read_output_scene_response(temporal && measured);
     if (!scene.current) {
         // A source or policy change can redraw the same PTS. Release its latched decision.
@@ -4820,7 +4856,7 @@ vec4 draw_highlights(float value, float pq_span) {
     float low = to_float(metered_min_i) + tolerance;
     if (pq_span == 0.0) {
         vec3 matches = vec3(step(high, value),
-                            float(enable_metering > 1u && abs(value - average) < tolerance),
+                            float(metered_show_matrix > 0u && abs(value - average) < tolerance),
                             step(value, low));
         return vec4(matches, 0.75 * max(max(matches.r, matches.g), matches.b));
     }
@@ -4828,7 +4864,7 @@ vec4 draw_highlights(float value, float pq_span) {
     // Map each PQ threshold to the fraction of the pixel below it.
     vec4 thresholds = vec4(high, average - tolerance, average + tolerance, low);
     vec4 below = clamp((thresholds - value) / pq_span + 0.5, 0.0, 1.0);
-    if (enable_metering <= 1u) below.z = below.y;
+    if (metered_show_matrix == 0u) below.z = below.y;
     vec3 matches = vec3(1.0 - below.x, below.z - below.y, below.w);
 
     // Count overlapping colors once for opacity. Only the part of AVG in
@@ -5299,7 +5335,7 @@ vec4 render_metering_preview() {
     if (inside) {
         color.rgb = composite_preview_layer(color.rgb, draw_highlights(value, pq_span));
     }
-    if (enable_metering > 1u) {
+    if (metered_show_matrix > 0u) {
         color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
     color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
