@@ -283,7 +283,6 @@
 
 //!BUFFER PREVIEW_METRICS
 //!VAR uint preview_metrics_count
-//!VAR uint preview_metrics_columns
 //!VAR uvec2 preview_metrics_breaks
 //!VAR vec4 preview_metrics_colors[8]
 //!VAR uint preview_metrics_glyphs[96]
@@ -3905,8 +3904,7 @@ void hook() {
 // Histogram heights are constant across each four-pixel bin, while the tone
 // curve varies once per plot column. Convert counts to logarithmic heights
 // and sample the curve once before drawing the panel.
-// Each visible metric measures its rounded value before writing glyphs.
-// The lanes share column widths to align decimal points across all groups.
+// Each visible metric writes its own fixed-width row independently.
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
@@ -4006,25 +4004,14 @@ uint metric_label_glyph(uint ch) {
     return ch == 32u ? FONT_SPACE : FONT_LETTERS[ch - 65u];
 }
 
-uint integer_digit_count(uint int_part) {
-    uint digits = 1u;
-    if      (int_part >= 10000u) digits = 5u;
-    else if (int_part >= 1000u)  digits = 4u;
-    else if (int_part >= 100u)   digits = 3u;
-    else if (int_part >= 10u)    digits = 2u;
-    return digits;
-}
-
 // Match the format selectors in the metadata pass.
 const uint FORMAT_NITS = 0u;
 const uint FORMAT_PERCENT = 1u;
 const uint FORMAT_EV = 2u;
 
-const int METRICS_ROW_SLOTS = preview_fields.length();
-// "MAX 10000.00" fills the twelve-cell row.
+// Reserve the full "MAX 10000.00" row even when the current values are short.
 const uint PREVIEW_METRICS_CHARACTERS =
     uint(preview_metrics_glyphs.length() / preview_metrics_colors.length());
-const uint VALUE_COLUMN = 4u;
 
 struct MetricNumber {
     uint hundredths;
@@ -4036,27 +4023,23 @@ MetricNumber format_metric_number(float raw, uint format) {
     float value = format == FORMAT_NITS ? pq_eotf(raw) : raw;
     float limit = format == FORMAT_EV ? 64.0 : (format == FORMAT_PERCENT ? 1.0 : 10000.0);
     float magnitude = abs(value);
-    // Round before measuring the number so a carry cannot shift the point.
     uint rounded = magnitude >= 0.0 ? uint(min(magnitude, limit) * 100.0 + 0.5) : 0u;
     return MetricNumber(rounded, format == FORMAT_PERCENT, value < 0.0 && rounded != 0u);
 }
 
-uint metric_columns(MetricNumber number) {
-    if (number.percent) return 1u + integer_digit_count(number.hundredths);
-    return uint(number.negative) + integer_digit_count(number.hundredths / 100u) + 3u;
-}
-
-void write_metric_row(uint row, uint slot, MetricNumber number, uint columns) {
+void write_metric_row(uint row, uint slot) {
     uint start = row * PREVIEW_METRICS_CHARACTERS;
-    uvec3 label = preview_fields[slot].xyz;
-    preview_metrics_glyphs[start] = metric_label_glyph(label.x);
-    preview_metrics_glyphs[start + 1u] = metric_label_glyph(label.y);
-    preview_metrics_glyphs[start + 2u] = metric_label_glyph(label.z);
-    preview_metrics_colors[row] = vec4(preview_samples[slot].rgb, 1.0);
+    uvec4 field = preview_fields[slot];
+    vec4 data = preview_samples[slot];
+    preview_metrics_glyphs[start] = metric_label_glyph(field.x);
+    preview_metrics_glyphs[start + 1u] = metric_label_glyph(field.y);
+    preview_metrics_glyphs[start + 2u] = metric_label_glyph(field.z);
+    preview_metrics_colors[row] = vec4(data.rgb, 1.0);
 
     // Both nits and EV end in two decimals. A blend fraction in hundredths
     // is already the integer percentage, aligned to the same right edge.
-    uint cursor = start + columns;
+    MetricNumber number = format_metric_number(data.w, field.w);
+    uint cursor = start + PREVIEW_METRICS_CHARACTERS;
     uint digits = number.hundredths;
     if (number.percent) {
         preview_metrics_glyphs[--cursor] = FONT_PERCENT;
@@ -4074,39 +4057,21 @@ void write_metric_row(uint row, uint slot, MetricNumber number, uint columns) {
     while (cursor > start + 3u) preview_metrics_glyphs[--cursor] = FONT_SPACE;
 }
 
-shared uint value_columns[METRICS_ROW_SLOTS];
-
 void prepare_preview_metrics(uint index) {
-    uint mask = 0u;
-    uint row = 0u;
-    bool visible = false;
-    MetricNumber number;
-    if (index < uint(METRICS_ROW_SLOTS)) {
-        mask = preview_input_mask | preview_meter_mask | preview_result_mask;
-        uint bit = 1u << index;
-        visible = (mask & bit) != 0u;
-        if (visible) {
-            row = uint(bitCount(mask & (bit - 1u)));
-            number = format_metric_number(preview_samples[index].w, preview_fields[index].w);
-            value_columns[row] = metric_columns(number);
-        }
-    }
-    barrier();
-    if (!visible) return;
+    if (index >= uint(preview_fields.length())) return;
+    uint mask = preview_input_mask | preview_meter_mask | preview_result_mask;
+    uint bit = 1u << index;
+    if ((mask & bit) == 0u) return;
 
-    uint count = uint(bitCount(mask));
-    // Reserve room for 999.99 so small variations do not move the column.
-    uint width = 6u;
-    for (uint i = 0u; i < count; i++) width = max(width, value_columns[i]);
-    uint columns = VALUE_COLUMN + width;
-    write_metric_row(row, index, number, columns);
+    uint row = uint(bitCount(mask & (bit - 1u)));
+    write_metric_row(row, index);
     if (row == 0u) {
+        uint count = uint(bitCount(mask));
         uint inputs = uint(bitCount(preview_input_mask));
         uint meters = uint(bitCount(preview_meter_mask));
         // A break at count is outside the panel. Empty groups add no space.
         preview_metrics_breaks = uvec2(inputs, meters > 0u ? inputs + meters : count);
         preview_metrics_count = count;
-        preview_metrics_columns = columns;
     }
 }
 
@@ -5223,7 +5188,7 @@ vec4 metrics_text_coverage(vec2 position, ivec2 breaks, int text_height) {
     ivec2 first = max(ivec2(floor(lo)), ivec2(0));
     ivec2 end = ivec2(ceil(hi));
     vec4 ink = vec4(0.0);
-    int row_end = min(end.x, int(preview_metrics_columns) * advance);
+    int row_end = min(end.x, PREVIEW_METRICS_CHARACTERS * advance);
     for (int y = first.y; y < min(end.y, text_height); y++) {
         // Collapse each extra gap onto the empty last cell of the prior line.
         int line_y = y;
@@ -5255,7 +5220,7 @@ vec4 draw_metrics_panel(vec2 px, float layout_height) {
     ivec2 breaks = ivec2(preview_metrics_breaks);
     int gaps = int(breaks.x < row_count) + int(breaks.y < row_count);
     int height = (row_count - 1) * int(LINE_H) + int(CHAR_H) + gaps * METRIC_GROUP_GAP;
-    float width = float(preview_metrics_columns) * (CHAR_W + SPACING) - SPACING;
+    float width = float(PREVIEW_METRICS_CHARACTERS) * (CHAR_W + SPACING) - SPACING;
     vec2 size = vec2(width, float(height)) * SCALE;
     vec2 o0 = vec2(MARGIN * SCALE, layout_height - MARGIN * SCALE - size.y);
     vec2 panel_min = o0 - vec2(PAD * SCALE);
