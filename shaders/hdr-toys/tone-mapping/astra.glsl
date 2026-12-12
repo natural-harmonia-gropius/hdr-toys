@@ -284,15 +284,15 @@
 
 //!BUFFER PREVIEW_DATA
 //!VAR uint preview_active_mask
-//!VAR uint preview_sources[8]
-//!VAR float preview_values[8]
+//!VAR uint preview_sources[7]
+//!VAR float preview_values[7]
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
 //!VAR uint preview_metrics_count
 //!VAR uvec2 preview_metrics_breaks
-//!VAR vec4 preview_metrics_colors[8]
-//!VAR uint preview_metrics_glyphs[96]
+//!VAR vec4 preview_metrics_colors[7]
+//!VAR uint preview_metrics_glyphs[84]
 //!STORAGE
 
 //!BUFFER PREVIEW_HISTOGRAM
@@ -1245,8 +1245,7 @@ const float METERING_AVERAGE_TRIM_PERCENTILE = 0.05;
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
-const float METERING_MATRIX_WEIGHT_MIN = 0.50;
-const float METERING_MATRIX_WEIGHT_MAX = 0.75;
+const float METERING_MATRIX_WEIGHT = 0.50;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
 const float METERING_MATRIX_DIFFERENCE_MIN = 36 * JND;
 const float METERING_MATRIX_DIFFERENCE_MAX = 144 * JND;
@@ -1469,12 +1468,8 @@ void publish_matrix_average(uint tid) {
         publish_averages(histogram_average, 0.0);
         return;
     }
-    // Increase matrix weight with disagreement, retaining at least 25%
-    // histogram weight inside the same active region.
     float average = matrix_partial[0].x / matrix_partial[0].y;
-    float confidence = matrix_difference_confidence(abs(average - histogram_average));
-    float weight = mix(METERING_MATRIX_WEIGHT_MIN, METERING_MATRIX_WEIGHT_MAX, confidence);
-    publish_averages(average, weight);
+    publish_averages(average, METERING_MATRIX_WEIGHT);
 }
 
 uint find_percentile_bin(
@@ -3084,7 +3079,7 @@ ExposureResult finalize_exposure(
     bool measured_auto = target.mode == EXPOSURE_AUTO_MEASURED;
     return ExposureResult(
         target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protected_frame,
-        measured_auto && metrics.average.matrix_weight < 1.0,
+        measured_auto,
         measured_auto && metrics.average.matrix_weight > 0.0
     );
 }
@@ -3102,9 +3097,8 @@ const uint METRIC_MIN = 1u;
 const uint METRIC_AVG = 2u;
 const uint METRIC_HST = 3u;
 const uint METRIC_MAT = 4u;
-const uint METRIC_MIX = 5u;
-const uint METRIC_EV  = 6u;
-const uint METRIC_EMX = 7u;
+const uint METRIC_EV  = 5u;
+const uint METRIC_EMX = 6u;
 
 void publish_metric(inout uint mask, uint slot, Metric metric) {
     if (metric.source == SOURCE_NONE) return;
@@ -3123,9 +3117,6 @@ void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
     }
     if (e.use_matrix) {
         publish_metric(mask, METRIC_MAT, Metric(m.average.matrix, SOURCE_MEASURED));
-    }
-    if (e.use_histogram && e.use_matrix) {
-        publish_metric(mask, METRIC_MIX, Metric(m.average.matrix_weight, SOURCE_DERIVED));
     }
 
     // Participation stays stable across zero EV and coincident peaks.
@@ -4345,10 +4336,9 @@ const uint FONT_LETTERS[26] = uint[26](
     0x7B6Fu, 0x13EFu, 0x49EFu, 0x5AEFu, 0x388Eu, 0x2497u, 0x7B6Du,
     0x256Du, 0x5FEDu, 0x5AADu, 0x24ADu, 0x72A7u
 );
-const uint FONT_PERCENT = 0x52A5u;
-const uint FONT_DOT     = 0x2000u;
-const uint FONT_MINUS   = 0x01C0u;
-const uint FONT_SPACE   = 0x0000u;
+const uint FONT_DOT   = 0x2000u;
+const uint FONT_MINUS = 0x01C0u;
+const uint FONT_SPACE = 0x0000u;
 
 uint metric_label_glyph(uint ch) {
     return ch == 32u ? FONT_SPACE : FONT_LETTERS[ch - 65u];
@@ -4395,20 +4385,18 @@ vec3 metric_label_color(uint source) {
 }
 
 const uint FORMAT_NITS = 0u;
-const uint FORMAT_PERCENT = 1u;
-const uint FORMAT_EV = 2u;
+const uint FORMAT_EV = 1u;
 
 // Indexed by METRIC_* in the publisher. Group boundaries are slot indices,
 // so omitted rows never leave holes or extra gaps in the compacted panel.
 const uint METER_BEGIN = 3u;
-const uint RESULT_BEGIN = 6u;
-const uvec4 METRIC_FIELDS[8] = uvec4[](
+const uint RESULT_BEGIN = 5u;
+const uvec4 METRIC_FIELDS[7] = uvec4[](
     uvec4(CH_M, CH_A, CH_X, FORMAT_NITS),
     uvec4(CH_M, CH_I, CH_N, FORMAT_NITS),
     uvec4(CH_A, CH_V, CH_G, FORMAT_NITS),
     uvec4(CH_H, CH_S, CH_T, FORMAT_NITS),
     uvec4(CH_M, CH_A, CH_T, FORMAT_NITS),
-    uvec4(CH_M, CH_I, CH_X, FORMAT_PERCENT),
     uvec4(CH_E, CH_V, CH_SPACE, FORMAT_EV),
     uvec4(CH_E, CH_M, CH_X, FORMAT_NITS)
 );
@@ -4419,16 +4407,15 @@ const uint PREVIEW_METRICS_CHARACTERS =
 
 struct MetricNumber {
     uint hundredths;
-    bool percent;
     bool negative;
 };
 
 MetricNumber format_metric_number(float raw, uint format) {
     float value = format == FORMAT_NITS ? pq_eotf(raw) : raw;
-    float limit = format == FORMAT_EV ? 64.0 : (format == FORMAT_PERCENT ? 1.0 : 10000.0);
+    float limit = format == FORMAT_EV ? 64.0 : 10000.0;
     float magnitude = abs(value);
     uint rounded = magnitude >= 0.0 ? uint(min(magnitude, limit) * 100.0 + 0.5) : 0u;
-    return MetricNumber(rounded, format == FORMAT_PERCENT, value < 0.0 && rounded != 0u);
+    return MetricNumber(rounded, value < 0.0 && rounded != 0u);
 }
 
 void write_metric_row(uint row, uint slot) {
@@ -4439,19 +4426,13 @@ void write_metric_row(uint row, uint slot) {
     preview_metrics_glyphs[start + 2u] = metric_label_glyph(field.z);
     preview_metrics_colors[row] = vec4(metric_label_color(preview_sources[slot]), 1.0);
 
-    // Both nits and EV end in two decimals. A blend fraction in hundredths
-    // is already the integer percentage, aligned to the same right edge.
     MetricNumber number = format_metric_number(preview_values[slot], field.w);
     uint cursor = start + PREVIEW_METRICS_CHARACTERS;
     uint digits = number.hundredths;
-    if (number.percent) {
-        preview_metrics_glyphs[--cursor] = FONT_PERCENT;
-    } else {
-        preview_metrics_glyphs[--cursor] = FONT_DIGITS[digits % 10u];
-        preview_metrics_glyphs[--cursor] = FONT_DIGITS[(digits / 10u) % 10u];
-        preview_metrics_glyphs[--cursor] = FONT_DOT;
-        digits /= 100u;
-    }
+    preview_metrics_glyphs[--cursor] = FONT_DIGITS[digits % 10u];
+    preview_metrics_glyphs[--cursor] = FONT_DIGITS[(digits / 10u) % 10u];
+    preview_metrics_glyphs[--cursor] = FONT_DOT;
+    digits /= 100u;
     do {
         preview_metrics_glyphs[--cursor] = FONT_DIGITS[digits % 10u];
         digits /= 10u;
@@ -5284,12 +5265,6 @@ vec4 draw_matrix_metering(vec2 position) {
         0.0,
         1.0
     );
-    float blend_visibility = mix(
-        0.90,
-        1.0,
-        metered_matrix_blend
-    );
-
     if (zone_weight <= 0.0) {
         return draw_excluded_matrix_zone(
             clamped_position * oriented_size / preview_scale(),
@@ -5322,8 +5297,7 @@ vec4 draw_matrix_metering(vec2 position) {
         signed_difference < 0.0 ? low : high,
         abs(signed_difference)
     );
-    float opacity = mix(0.40, 0.72, relative_weight) *
-                    blend_visibility;
+    float opacity = 0.95 * mix(0.40, 0.72, relative_weight);
     return vec4(tint, opacity * coverage);
 }
 
