@@ -313,6 +313,8 @@
 //!BIND HOOKED
 //!SAVE METERING
 //!COMPONENTS 2
+//!WIDTH HOOKED.w HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
+//!HEIGHT HOOKED.h HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
 //!WHEN enable_metering 0 > max_pq_y 0 > ! scene_max_r 0 > scene_max_g 0 > + scene_max_b 0 > + ! * force_metering + * preview_metering +
 //!DESC metering (intensity map)
 
@@ -364,14 +366,51 @@ float metering_max_rgb(vec3 rgb) {
 // METERING stores PQ of linear Rec. 2020 luminance in .x and PQ of the
 // largest linear RGB channel in .y. The resampling and optional blur
 // operate in PQ on both channels. Only .xy are stored.
+vec2 metering_pair(vec3 rgb) {
+    return vec2(metering_intensity(rgb), metering_max_rgb(rgb));
+}
+
+// Spacing of binary16 values in the nonnegative PQ range. The smallest
+// normal exponent also gives the fixed spacing of subnormals near black.
+vec2 pq_half_step(vec2 value) {
+    const float min_normal = 1.0 / 16384.0;
+    uvec2 exponent = floatBitsToUint(max(value, vec2(min_normal))) & 0x7f800000u;
+    return uintBitsToFloat(exponent - (10u << 23u));
+}
+
+vec2 metering_texel(ivec2 p) {
+    vec3 rgb = HOOKED_mul * texelFetch(HOOKED_raw, p, 0).rgb;
+    vec2 pq = metering_pair(rgb);
+    // Reproduce the intermediate FP16 render target before filtering.
+    vec2 spacing = pq_half_step(pq);
+    return floor(pq / spacing) * spacing;
+}
+
+// Match the measured 2:1 linear filter on RTX 3080 (D3D11 and Vulkan).
+// Align the four samples per channel with four extra fractional bits,
+// then round the average to the nearest half, breaking ties upwards.
+vec2 metering_quad(ivec2 p) {
+    vec2 a = metering_texel(p);
+    vec2 b = metering_texel(p + ivec2(1, 0));
+    vec2 c = metering_texel(p + ivec2(0, 1));
+    vec2 d = metering_texel(p + ivec2(1, 1));
+    vec2 quantum = pq_half_step(max(max(a, b), max(c, d))) / 16.0;
+    vec2 sum = floor(a / quantum) + floor(b / quantum) +
+               floor(c / quantum) + floor(d / quantum);
+    vec2 mean = sum * (0.25 * quantum);
+    vec2 spacing = pq_half_step(mean);
+    return floor(mean / spacing + 0.5) * spacing;
+}
+
 vec4 hook() {
+    // Match WIDTH, HEIGHT and the first halving pass. Only even dimensions
+    // above both orientations' thresholds guarantee a centered 2x2 footprint.
+    ivec2 size = ivec2(HOOKED_size);
+    if (all(greaterThan(size, ivec2(1024))) && all(equal(size & 1, ivec2(0)))) {
+        return vec4(metering_quad(ivec2(gl_FragCoord.xy) * 2), 0.0, 1.0);
+    }
     vec3 rgb = HOOKED_tex(HOOKED_pos).rgb;
-    return vec4(
-        metering_intensity(rgb),
-        metering_max_rgb(rgb),
-        0.0,
-        1.0
-    );
+    return vec4(metering_pair(rgb), 0.0, 1.0);
 }
 
 //!HOOK OUTPUT
@@ -381,11 +420,12 @@ vec4 hook() {
 //!COMPONENTS 2
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
-//!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * +
+//!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * + HOOKED.w 1025 < HOOKED.h 1025 < + HOOKED.w 2 % + HOOKED.h 2 % + *
 //!DESC metering (spatial stabilization, halve 1)
 
-// Each axis halves only above twice its analysis size (1024x576 landscape).
-// For portrait output, shift each threshold by 1024 - 576 = 448 to swap them.
+// Skip this pass when the intensity map already halved both axes.
+// Otherwise halve only axes above twice the analysis size (1024x576
+// landscape). Swap the thresholds by 1024 - 576 = 448 for portrait.
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
