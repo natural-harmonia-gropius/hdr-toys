@@ -267,7 +267,6 @@
 //!VAR uvec4 previous_metering_controls
 //!VAR vec2 previous_temporal_controls
 //!VAR float curve_temporal_values[1024]
-//!VAR float curve_display_values[1024]
 //!VAR vec4 previous_shape_controls
 //!VAR vec4 previous_output_controls
 //!VAR float curve_temporal_alpha
@@ -275,6 +274,11 @@
 //!VAR float curve_deferred_time
 //!VAR uint curve_temporal_action
 //!VAR vec2 curve_temporal_endpoints
+//!STORAGE
+
+//!BUFFER MAPPING
+//!VAR vec4 display_snapshot
+//!VAR vec2 curve_segments[1024]
 //!STORAGE
 
 //!BUFFER METADATA
@@ -3297,6 +3301,7 @@ void hook() { update_metering_metadata(); }
 //!HOOK OUTPUT
 //!BIND METADATA
 //!BIND OUTPUT_TEMPORAL
+//!BIND MAPPING
 //!SAVE LUTS
 //!WIDTH 4225
 //!HEIGHT 195
@@ -3840,10 +3845,19 @@ void publish_curve_sample(int index, uint action, CurveSample result) {
     if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
         curve_temporal_values[index] = result.history_value;
     }
-    curve_display_values[index] = result.display_value;
+    // Each invocation owns one FP32 knot. Write it to its two neighboring
+    // segments so a pixel can load both interpolation endpoints together.
+    // The last segment repeats the final knot for a coordinate of exactly 1.
+    curve_segments[index].x = result.display_value;
+    if (index > 0) curve_segments[index - 1].y = result.display_value;
+    if (index == CURVE_SIZE - 1) curve_segments[index].y = result.display_value;
 }
 
 void generate_curve_lut(int index) {
+    // Exposure and the display range can change even on a held curve.
+    if (index == 0) {
+        display_snapshot = vec4(exposure_scale, output_min_tone, output_max_tone, reverse_max_tone);
+    }
     uint action = curve_temporal_action;
     // During partial protection the last display differs from history.
     if (action == HISTORY_HOLD) return;
@@ -4340,7 +4354,7 @@ void hook() {
 //!HOOK OUTPUT
 //!BIND METERED
 //!BIND PREVIEW_DATA
-//!BIND OUTPUT_TEMPORAL
+//!BIND MAPPING
 //!BIND PREVIEW_HISTOGRAM
 //!BIND PREVIEW_METRICS
 //!SAVE EMPTY
@@ -4412,12 +4426,11 @@ float tone_to_pq(float tone) {
     return clamp(pow(iz, 1.0 / 1.7), pq_black, 1.0);
 }
 float sample_preview_curve(float coordinate) {
-    const int last = curve_display_values.length() - 1;
+    const int last = curve_segments.length() - 1;
     float position = clamp(coordinate, 0.0, 1.0) * float(last);
     int lower_index = int(floor(position));
-    float lower = curve_display_values[lower_index];
-    float upper = curve_display_values[min(lower_index + 1, last)];
-    return lower + fract(position) * (upper - lower);
+    vec2 segment = curve_segments[lower_index];
+    return segment.x + fract(position) * (segment.y - segment.x);
 }
 
 float preview_curve_pq(float pq_coordinate) {
@@ -4681,8 +4694,8 @@ const int DETAIL_RADIUS = 9;
 const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
 
-float detail_range_width(float tone) {
-    return max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+float detail_range_width(float tone, float white) {
+    return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
 }
 
 shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
@@ -4691,7 +4704,7 @@ shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
 // Leave room for half-float rounding and keep at least half the midpoint.
 float detail_guide_cutoff() {
     float earliest = CURVE_MIDPOINT * output_max_tone;
-    float lower = earliest - detail_range_width(earliest);
+    float lower = earliest - detail_range_width(earliest, output_max_tone);
     return min(0.5 * earliest, lower - 0.001 * output_max_tone);
 }
 
@@ -4731,7 +4744,7 @@ void hook() {
         imageStore(out_image, p, vec4(tone, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / detail_range_width(tone);
+    float inv_range = 1.0 / detail_range_width(tone, output_max_tone);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4756,8 +4769,7 @@ void hook() {
 //!BIND LUTS
 //!BIND DETAIL
 //!BIND CHROMA_BOUNDARY
-//!BIND METADATA
-//!BIND OUTPUT_TEMPORAL
+//!BIND MAPPING
 //!DESC tone mapping (astra)
 
 // These dimensions and offsets match the LUTS atlas generation pass.
@@ -4769,7 +4781,7 @@ const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
 const int FORWARD_LUT_ROW = 0;
 const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
-const int CURVE_SIZE = curve_display_values.length();
+const int CURVE_SIZE = curve_segments.length();
 const int FORWARD_LUT = 0;
 const int REVERSE_LUT = 1;
 
@@ -4923,9 +4935,15 @@ vec2 encode_chroma_coordinates(vec2 ratio) {
     );
 }
 
-float encode_output_lightness(float lightness) {
-    float range = max(reverse_max_tone - output_min_tone, 1e-6);
-    return clamp((lightness - output_min_tone) / range, 0.0, 1.0);
+struct DisplayRange {
+    float black;
+    float white;
+    float reverse_ceiling;
+};
+
+float encode_output_lightness(float lightness, DisplayRange display) {
+    float range = max(display.reverse_ceiling - display.black, 1e-6);
+    return clamp((lightness - display.black) / range, 0.0, 1.0);
 }
 
 vec3 encode_forward_coordinates(vec3 exposed_rgb) {
@@ -4940,9 +4958,9 @@ struct ReverseSlice {
     float unit;
 };
 
-ReverseSlice reverse_slice(float lightness) {
+ReverseSlice reverse_slice(float lightness, DisplayRange display) {
     float tone = max(lightness, 0.0);
-    return ReverseSlice(encode_output_lightness(tone), chroma_unit(tone));
+    return ReverseSlice(encode_output_lightness(tone, display), chroma_unit(tone));
 }
 
 float safe_chroma_unit(ReverseSlice slice) {
@@ -4959,8 +4977,8 @@ vec3 sample_forward_lut(vec3 rgb) {
     return sample_lut_tetrahedral(coordinates, FORWARD_LUT);
 }
 
-vec3 apply_exposure(vec3 rgb) {
-    return rgb * exposure_scale;
+vec3 apply_exposure(vec3 rgb, float scale) {
+    return rgb * scale;
 }
 
 vec3 sample_reverse_lut(ReverseSlice slice, vec2 chroma) {
@@ -4988,9 +5006,8 @@ float sample_tone_curve_lut(float x) {
     const int last = CURVE_SIZE - 1;
     float position = sanitize_bounded(x, 0.0, 1.0) * float(last);
     int lower_index = int(floor(position));
-    float lower = curve_display_values[lower_index];
-    float upper = curve_display_values[min(lower_index + 1, last)];
-    return lower + fract(position) * (upper - lower);
+    vec2 segment = curve_segments[lower_index];
+    return segment.x + fract(position) * (segment.y - segment.x);
 }
 
 float curve_local_slope(float x) {
@@ -5001,13 +5018,14 @@ float curve_local_slope(float x) {
     float weight = position - float(lower_index);
 
     // Estimate the slope from the same FP32 samples as the lightness lookup.
-    float lower_value = curve_display_values[lower_index];
-    float upper_value = curve_display_values[upper_index];
+    vec2 segment = curve_segments[lower_index];
+    float lower_value = segment.x;
+    float upper_value = segment.y;
     float previous_value = lower_index > 0
-        ? curve_display_values[lower_index - 1]
+        ? curve_segments[lower_index - 1].x
         : 2.0 * lower_value - upper_value;
     float next_value = upper_index < CURVE_SIZE - 1
-        ? curve_display_values[upper_index + 1]
+        ? curve_segments[upper_index].y
         : 2.0 * upper_value - lower_value;
 
     // Derivative of a cubic B-spline reconstruction: blend three secant
@@ -5154,19 +5172,19 @@ vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float cont
     return chroma * contrast_gain * attenuation;
 }
 
-float highlight_detail_weight(float tone) {
-    float knee = curve_highlight_knee(output_max_tone);
-    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_tone, 1e-5), tone);
+float highlight_detail_weight(float tone, float white) {
+    float knee = curve_highlight_knee(white);
+    float shoulder = smoothstep(knee, knee + max(0.15 * white, 1e-5), tone);
     return detail_recovery * shoulder;
 }
 
 const float DETAIL_RANGE_SCALE = 0.12;
 
-float detail_range_width(float tone) {
-    return max(DETAIL_RANGE_SCALE * (output_max_tone + tone), 1e-5);
+float detail_range_width(float tone, float white) {
+    return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
 }
 
-float sample_highlight_band(float tone) {
+float sample_highlight_band(float tone, float white) {
     // Joint bilinear upsampling. A thin feature without a matching guide
     // sample gets proportionally less correction. Gather order is 01,11,10,00.
     vec2 position = DETAIL_pos * DETAIL_size - 0.5;
@@ -5178,14 +5196,14 @@ float sample_highlight_band(float tone) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - tone) / detail_range_width(tone);
+    vec4 distance = (guide - tone) / detail_range_width(tone, white);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
 
-float recover_highlight_lightness(float tone, float mapped, float weight) {
-    float detail = sample_highlight_band(tone);
-    float detail_floor = max(0.004 * output_max_tone, 1e-6);
+float recover_highlight_lightness(float tone, float mapped, float weight, DisplayRange display) {
+    float detail = sample_highlight_band(tone, display.white);
+    float detail_floor = max(0.004 * display.white, 1e-6);
     if (abs(detail) <= detail_floor) {
         return mapped;
     }
@@ -5200,30 +5218,32 @@ float recover_highlight_lightness(float tone, float mapped, float weight) {
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
-    float room = max(min(output_max_tone - mapped, mapped - output_min_tone), 0.0);
+    float room = max(min(display.white - mapped, mapped - display.black), 0.0);
     return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
-vec3 tone_mapping(vec3 tone_color) {
+vec3 tone_mapping(vec3 tone_color, DisplayRange display) {
     float mapped_tone = sample_tone_curve_lut(tone_color.x);
     if (detail_recovery > 0.0) {
-        float weight = highlight_detail_weight(tone_color.x);
+        float weight = highlight_detail_weight(tone_color.x, display.white);
         if (weight > 0.0) {
-            mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight);
+            mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight, display);
         }
     }
     vec2 desired_chroma = correct_chroma(
         tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
     );
-    ReverseSlice slice = reverse_slice(mapped_tone);
+    ReverseSlice slice = reverse_slice(mapped_tone, display);
     return recover_gamut_rgb(slice, constrain_chroma(desired_chroma, slice));
 }
 
 vec4 hook() {
     vec4 color = HOOKED_tex(HOOKED_pos);
-    vec3 exposed_rgb = apply_exposure(color.rgb);
+    vec4 state = display_snapshot;
+    DisplayRange display = DisplayRange(state.y, state.z, state.w);
+    vec3 exposed_rgb = apply_exposure(color.rgb, state.x);
     vec3 input_color = sample_forward_lut(exposed_rgb);
-    color.rgb = tone_mapping(input_color);
+    color.rgb = tone_mapping(input_color, display);
     return color;
 }
 
