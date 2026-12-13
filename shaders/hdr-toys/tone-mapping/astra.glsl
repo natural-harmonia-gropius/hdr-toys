@@ -208,6 +208,7 @@
 //!VAR uint metered_observe_scene
 //!VAR uint metered_scene_matrix
 //!VAR uint metered_show_matrix
+//!VAR uint metered_region_pending
 //!STORAGE
 
 //!BUFFER METERING_HISTOGRAM
@@ -221,12 +222,13 @@
 //!VAR uint region_height
 //!VAR uint region_accepted
 //!VAR uint region_candidate
-//!VAR float region_since
 //!VAR float region_pts
 //!VAR float region_interval
+//!VAR vec4 region_since
+//!VAR vec4 region_reference
 //!VAR uint region_map_ready
 //!STORAGE
-00000000000000000000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
@@ -574,8 +576,9 @@ shared uint border_outer_mask[4];
 shared uint border_center_support[4];
 shared uint border_zone_masks[36];
 shared uint border_zone_count[4];
+shared uint border_support[4];
 shared uint border_step_masks[20];
-shared uint border_dark[4];
+shared float border_reference[4];
 shared uint border_confirmed[4];
 
 // Every probe on a ray follows the same inward normal.
@@ -672,12 +675,12 @@ uint border_side_margin(uint side) {
     uint opposite = side ^ 1u;
     uint count = border_zone_count[side];
     // Only matching black mattes may borrow a step from the opposite side.
-    bool paired = border_dark[side] != 0u && border_dark[opposite] != 0u &&
-                  border_confirmed[opposite] != 0u && border_zone_count[opposite] == count;
+    bool paired = all(bvec3(max(border_reference[side], border_reference[opposite]) <= BORDER_NEAR_BLACK,
+                            border_confirmed[opposite] != 0u, border_zone_count[opposite] == count));
     return border_confirmed[side] != 0u || paired ? count : 0u;
 }
 
-uvec4 detect_border_margins(uint tid) {
+void measure_borders(uint tid) {
     uint side = tid / 64u;
     uint lane = tid % 64u;
     uint ray = lane % 32u;
@@ -723,13 +726,19 @@ uvec4 detect_border_margins(uint tid) {
     barrier();
     if (lane == 0u) {
         uint count = 0u;
+        uint support = stops;
         for (uint zone = 0u; zone < stops; zone++) {
-            if (!border_covered(border_zone_masks[9u * side + zone], 20)) {
+            uint mask = border_zone_masks[9u * side + zone];
+            if (!border_covered(mask, 20)) {
                 count = zone;
+                // Partial coverage can briefly support an existing matte.
+                // It can never establish a new margin.
+                support = zone + uint(bitCount(mask) >= 12);
                 break;
             }
         }
         border_zone_count[side] = count;
+        border_support[side] = support;
     }
     barrier();
     uint count = border_zone_count[side];
@@ -745,18 +754,31 @@ uvec4 detect_border_margins(uint tid) {
     }
     barrier();
     if (lane == 0u) {
-        bool dark = reference <= BORDER_NEAR_BLACK;
-        border_dark[side] = uint(dark);
-        border_confirmed[side] = uint(border_straight_step(side, dark));
+        border_reference[side] = reference;
+        border_confirmed[side] = uint(border_straight_step(side, reference <= BORDER_NEAR_BLACK));
     }
     barrier();
-    if (tid != 0u) {
-        return uvec4(0u);
-    }
+}
+
+struct BorderObservation {
+    uvec4 margin;
+    uvec4 support;
+    vec4 reference;
+};
+
+uvec4 limit_border_margins(uvec4 margin, uvec4 fallback) {
+    // Keep at least four columns and three rows. Conflicting votes on
+    // one axis must not discard an independently established matte.
+    return uvec4(margin.x + margin.y <= 12u ? margin.xy : fallback.xy,
+                 margin.z + margin.w <= 6u ? margin.zw : fallback.zw);
+}
+
+BorderObservation read_border_observation() {
     uvec4 margin = uvec4(border_side_margin(0u), border_side_margin(1u),
                          border_side_margin(2u), border_side_margin(3u));
-    // Keep at least four columns and three rows for metering.
-    return margin.x + margin.y <= 12u && margin.z + margin.w <= 6u ? margin : uvec4(0u);
+    uvec4 support = uvec4(border_support[0], border_support[1], border_support[2], border_support[3]);
+    vec4 reference = vec4(border_reference[0], border_reference[1], border_reference[2], border_reference[3]);
+    return BorderObservation(limit_border_margins(margin, uvec4(0u)), support, reference);
 }
 
 // Store edge insets in complete 32x32 zones. Zero in all four bytes is a full frame.
@@ -830,10 +852,30 @@ TemporalStep evaluate_temporal_step(
     return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
-void update_active_region(FrameContext frame, uvec2 size, uvec4 candidate, uint role) {
+const float REGION_CONFIRM_SECONDS = 0.25;
+const float REGION_HOLD_SECONDS = 0.125;
+
+// Each edge can gain zones, reveal picture, or briefly lose its step to
+// an obstruction. A shorter confirmed margin always reveals picture now.
+uvec4 resolve_active_margins(
+    BorderObservation candidate, uvec4 previous, vec4 previous_reference, vec4 elapsed
+) {
+    uvec4 confirmed = mix(min(previous, candidate.margin), candidate.margin,
+                          greaterThanEqual(elapsed, vec4(REGION_CONFIRM_SECONDS)));
+    // Only hold a missing step while the old strip and matte level still
+    // have support. An exposed edge or a change of level cancels the hold.
+    uvec4 held = mix(previous, uvec4(0u), notEqual(candidate.margin, uvec4(0u)));
+    held = mix(held, uvec4(0u), lessThan(candidate.support, previous));
+    held = mix(held, uvec4(0u), greaterThan(abs(candidate.reference - previous_reference),
+                                           vec4(BORDER_STEP_MIN)));
+    held = mix(held, uvec4(0u), greaterThanEqual(elapsed, vec4(REGION_HOLD_SECONDS)));
+    return limit_border_margins(max(confirmed, held), confirmed);
+}
+
+void update_active_region(FrameContext frame, uvec2 size, BorderObservation candidate, uint role) {
     TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, 0.5, 1e-6);
     bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
-    uint packed_candidate = pack_margins(candidate);
+    uint packed_candidate = pack_margins(candidate.margin);
     bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
     bool history_restarted = step.event == TIME_INITIAL || step.event == TIME_INVALID ||
                              step.event == TIME_REVERSE || replaced ||
@@ -847,27 +889,21 @@ void update_active_region(FrameContext frame, uvec2 size, uvec4 candidate, uint 
         history_restarted = step.event == TIME_GAP && abs(step.elapsed - region_interval) > tolerance;
         region_interval = step.elapsed;
     }
-    if (history_restarted) {
-        region_accepted = 0u;
-        region_candidate = region_accepted;
-        region_since = frame.pts;
-    }
-    uint previous = region_accepted;
-    bool candidate_changed = packed_candidate != region_candidate;
-    if (candidate_changed) {
-        region_candidate = packed_candidate;
-        region_since = frame.pts;
-    }
-    uvec4 old = unpack_margins(previous);
-    // Reveal newly occupied edges immediately. Crop only after the same
-    // four edges have persisted for a quarter second of media time.
-    uvec4 expanded = min(old, candidate);
-    region_accepted = frame.valid_pts && frame.pts - region_since >= 0.25
-        ? packed_candidate : pack_margins(expanded);
-    bool accepted_changed = region_accepted != previous;
-    // DSM starts a new history on candidate transitions, including those
-    // inside the crop holdoff where accepted bounds stay the same.
-    metered_region_changed = uint(history_restarted || candidate_changed || accepted_changed);
+    // A subtitle on one edge must not restart the other three clocks.
+    uint previous = history_restarted ? 0u : region_accepted;
+    bvec4 changed = notEqual(candidate.margin, unpack_margins(region_candidate));
+    vec4 since = history_restarted ? vec4(frame.pts) : mix(region_since, vec4(frame.pts), changed);
+    uvec4 accepted = resolve_active_margins(
+        candidate, unpack_margins(previous), region_reference, vec4(frame.pts) - since
+    );
+    region_since = since;
+    region_candidate = packed_candidate;
+    region_reference = mix(region_reference, candidate.reference, notEqual(candidate.margin, uvec4(0u)));
+    region_accepted = pack_margins(accepted);
+    // Only a change to the sampled region invalidates the scene model.
+    // Until a new matte is confirmed, its pixels can mimic a shot cut.
+    metered_region_changed = uint(history_restarted || region_accepted != previous);
+    metered_region_pending = uint(any(greaterThan(candidate.margin, accepted)));
     metered_active_margins = region_accepted;
     region_for_output = role;
     region_width = size.x;
@@ -884,8 +920,9 @@ void hook() {
     for (uint offset = 0u; offset < 4u; ++offset) {
         metered_histogram[first + offset] = 0u;
     }
-    uvec4 candidate = detect_border_margins(lane);
+    measure_borders(lane);
     if (lane == 0u) {
+        BorderObservation candidate = read_border_observation();
         bool for_output = measured_metering_enabled();
         publish_metering_policy(for_output);
         update_active_region(read_frame_context(), uvec2(HOOKED_size), candidate, uint(for_output));
@@ -1862,7 +1899,8 @@ bool dsm_updating() {
 }
 
 bool dsm_observation_available() {
-    return all(bvec2(metered_histogram_count > 0u, dsm_valid_pq(metered_histogram_average)));
+    return all(bvec3(metered_region_pending == 0u, metered_histogram_count > 0u,
+                     dsm_valid_pq(metered_histogram_average)));
 }
 
 // A different active region, matrix source or spatial filter starts a new model.
