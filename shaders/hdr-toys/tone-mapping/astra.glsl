@@ -297,6 +297,7 @@
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
+//!VAR uvec4 preview_highlight_inputs
 //!VAR uint preview_metrics_count
 //!VAR uvec2 preview_metrics_breaks
 //!VAR vec4 preview_metrics_colors[7]
@@ -4586,6 +4587,14 @@ void prepare_preview_metrics(uint index) {
 void hook() {
     // One 256-lane workgroup covers the entire plot.
     uint index = gl_LocalInvocationIndex;
+    if (index == 0u) {
+        // Keep the PQ12 endpoints in separate 16-bit halves so the overlay
+        // can read the full highlight policy in one vector per pixel.
+        preview_highlight_inputs = uvec4(
+            metered_min_i | (metered_max_i << 16u),
+            metered_avg_i, metered_active_margins, metered_show_matrix
+        );
+    }
     if (index < PREVIEW_HISTOGRAM_SIZE) {
         prepare_preview_histogram_bin(index);
     }
@@ -5336,14 +5345,14 @@ float stroke_coverage(float signed_distance, float width) {
 // The panel overlays, in the order render_metering_preview composites them.
 // Mark raw observations on the analysis map, even in diagnostic-only mode.
 // The numeric panel independently reports the values chosen for the output.
-vec4 draw_highlights(float value, float pq_span) {
+vec4 draw_highlights(float value, float pq_span, uvec2 levels, bool show_matrix) {
     const float tolerance = 5.0 * JND;
-    float high = to_float(metered_max_i) - tolerance;
-    float average = to_float(metered_avg_i);
-    float low = to_float(metered_min_i) + tolerance;
+    float high = to_float(levels.x >> 16u) - tolerance;
+    float average = to_float(levels.y);
+    float low = to_float(levels.x & 0xffffu) + tolerance;
     if (pq_span == 0.0) {
         vec3 matches = vec3(step(high, value),
-                            float(metered_show_matrix > 0u && abs(value - average) < tolerance),
+                            float(show_matrix && abs(value - average) < tolerance),
                             step(value, low));
         return vec4(matches, 0.75 * max(max(matches.r, matches.g), matches.b));
     }
@@ -5351,7 +5360,7 @@ vec4 draw_highlights(float value, float pq_span) {
     // Map each PQ threshold to the fraction of the pixel below it.
     vec4 thresholds = vec4(high, average - tolerance, average + tolerance, low);
     vec4 below = clamp((thresholds - value) / pq_span + 0.5, 0.0, 1.0);
-    if (metered_show_matrix == 0u) below.z = below.y;
+    if (!show_matrix) below.z = below.y;
     vec3 matches = vec3(1.0 - below.x, below.z - below.y, below.w);
 
     // Count overlapping colors once for opacity. Only the part of AVG in
@@ -5830,14 +5839,17 @@ vec4 render_metering_preview() {
     // Evaluate the screen-space derivative before clipping the highlight mask.
     float value = METERING_tex(mp).x;
     float pq_span = fwidth(value);
-    vec4 bounds = vec4(active_zone_bounds(metered_active_margins));
+    uvec4 mask = preview_highlight_inputs;
+    bool show_matrix = mask.w != 0u;
+    vec4 bounds = vec4(active_zone_bounds(mask.z));
     vec2 matrix_position = mp * vec2(PREVIEW_MATRIX_SIZE);
     bool inside = all(greaterThanEqual(matrix_position, bounds.xz)) &&
                   all(lessThan(matrix_position, bounds.yw));
     if (inside) {
-        color.rgb = composite_preview_layer(color.rgb, draw_highlights(value, pq_span));
+        vec4 highlights = draw_highlights(value, pq_span, mask.xy, show_matrix);
+        color.rgb = composite_preview_layer(color.rgb, highlights);
     }
-    if (metered_show_matrix > 0u) {
+    if (show_matrix) {
         color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
     if (in_preview_strip(px.x)) {
