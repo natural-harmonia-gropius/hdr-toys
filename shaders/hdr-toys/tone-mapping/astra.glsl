@@ -566,21 +566,36 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 const float JND = 1.0 / 720.0;
 const float BORDER_FLAT_TOLERANCE = 3 * JND;
 const float BORDER_STEP_MIN = 7 * JND;
+const float BORDER_NEAR_BLACK = 0.10;
+const float BORDER_DARK_TOLERANCE = 7 * JND;
 
 shared float border_outer[128];
 shared uint border_outer_mask[4];
 shared uint border_center_support[4];
 shared uint border_zone_masks[36];
 shared uint border_zone_count[4];
-shared uint border_step_votes[20];
+shared uint border_step_masks[20];
+shared uint border_dark[4];
 shared uint border_confirmed[4];
 
-float border_probe(uint side, uint ray, uint depth) {
+// Every probe on a ray follows the same inward normal.
+struct BorderRay {
+    ivec2 origin;
+    ivec2 inward;
+};
+
+BorderRay border_ray(uint side, uint ray) {
     uint span = side < 2u ? 288u : 512u;
-    uint along = (8u * ray + 1u + (5u * ray) % 7u) * span / 256u;
-    ivec2 p = side < 2u
-        ? ivec2(side == 0u ? depth : 511u - depth, along)
-        : ivec2(along, side == 2u ? depth : 287u - depth);
+    int along = int((8u * ray + 1u + (5u * ray) % 7u) * span / 256u);
+    int inward = (side & 1u) == 0u ? 1 : -1;
+    if (side < 2u) {
+        return BorderRay(ivec2(side == 0u ? 0 : 511, along), ivec2(inward, 0));
+    }
+    return BorderRay(ivec2(along, side == 2u ? 0 : 287), ivec2(0, inward));
+}
+
+float border_probe(BorderRay path, uint depth) {
+    ivec2 p = path.origin + int(depth) * path.inward;
     return METERING_mul * texelFetch(METERING_raw, p, 0).x;
 }
 
@@ -602,32 +617,63 @@ bool border_covered(uint mask, int required) {
            (bitCount(mask & 0x000000fcu) >= 5 && bitCount(mask & 0x3f000000u) >= 5);
 }
 
-bool border_fills_zone(uint side, uint ray, uint zone, float reference) {
+bool border_fills_zone(BorderRay path, uint zone, float reference) {
     uint last = (zone + 1u) * 32u - 1u;
-    float residual = abs(border_probe(side, ray, last) - reference);
+    // A matching endpoint alone can hide picture detail inside the strip.
+    if (abs(border_probe(path, last - 15u) - reference) > BORDER_FLAT_TOLERANCE) {
+        return false;
+    }
+    float residual = abs(border_probe(path, last) - reference);
     if (residual <= BORDER_FLAT_TOLERANCE) {
         return true;
     }
+    // Filtering can lift several texels just inside a black matte. Allow
+    // that shoulder only when it is small relative to the picture step.
+    if (reference <= BORDER_NEAR_BLACK && residual <= 2.0 * BORDER_DARK_TOLERANCE) {
+        float outer = abs(border_probe(path, last - 3u) - reference);
+        float inner = abs(border_probe(path, last + 5u) - reference);
+        if (outer <= BORDER_DARK_TOLERANCE && residual <= 0.10 * inner) {
+            return true;
+        }
+    }
     // Downscaling mixes the last matte texel with the picture. In that
     // case the last texel should still be on the matte half of the step.
-    return abs(border_probe(side, ray, last - 2u) - reference) <= BORDER_FLAT_TOLERANCE &&
-           residual <= 0.5 * abs(border_probe(side, ray, last + 2u) - reference);
+    return abs(border_probe(path, last - 2u) - reference) <= BORDER_FLAT_TOLERANCE &&
+           residual <= 0.5 * abs(border_probe(path, last + 2u) - reference);
 }
 
-bool border_ray_has_step(uint side, uint ray, uint depth, float reference) {
-    float outside = border_probe(side, ray, depth - 4u);
-    if (abs(outside - reference) > BORDER_FLAT_TOLERANCE) {
+bool border_ray_has_step(BorderRay path, uint depth, float reference) {
+    float outside = border_probe(path, depth - 4u);
+    // This is also the outer sample of the filtered shoulder above.
+    float tolerance = reference <= BORDER_NEAR_BLACK ? BORDER_DARK_TOLERANCE : BORDER_FLAT_TOLERANCE;
+    if (abs(outside - reference) > tolerance) {
         return false;
     }
-    float before = border_probe(side, ray, depth - 8u);
-    float inside = border_probe(side, ray, depth + 4u);
+    float before = border_probe(path, depth - 8u);
+    float inside = border_probe(path, depth + 4u);
     return abs(inside - outside) >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before));
+}
+
+bool border_straight_step(uint side, bool dark) {
+    // A sky or wall can be as flat as a matte. Require broad agreement
+    // at one depth. A black matte can lose central rays to subtitles.
+    for (uint i = 0u; i < 5u; i++) {
+        uint mask = border_step_masks[5u * side + i];
+        int votes = bitCount(mask);
+        ivec2 halves = bitCount(uvec2(mask & 0xffffu, mask >> 16u));
+        if (votes >= 22 || (dark && votes >= 11 && all(greaterThanEqual(halves, ivec2(2))))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint border_side_margin(uint side) {
     uint opposite = side ^ 1u;
     uint count = border_zone_count[side];
-    bool paired = border_confirmed[opposite] != 0u && border_zone_count[opposite] == count;
+    // Only matching black mattes may borrow a step from the opposite side.
+    bool paired = border_dark[side] != 0u && border_dark[opposite] != 0u &&
+                  border_confirmed[opposite] != 0u && border_zone_count[opposite] == count;
     return border_confirmed[side] != 0u || paired ? count : 0u;
 }
 
@@ -635,8 +681,9 @@ uvec4 detect_border_margins(uint tid) {
     uint side = tid / 64u;
     uint lane = tid % 64u;
     uint ray = lane % 32u;
+    BorderRay path = border_ray(side, ray);
     if (lane < 32u) {
-        border_outer[side * 32u + ray] = border_probe(side, ray, 2u);
+        border_outer[side * 32u + ray] = border_probe(path, 2u);
     }
     if (lane == 0u) {
         border_outer_mask[side] = 0u;
@@ -646,7 +693,7 @@ uvec4 detect_border_margins(uint tid) {
         border_zone_masks[tid] = 0u;
     }
     if (tid < 20u) {
-        border_step_votes[tid] = 0u;
+        border_step_masks[tid] = 0u;
     }
     barrier();
     float reference = border_edge_reference(side);
@@ -668,7 +715,7 @@ uvec4 detect_border_margins(uint tid) {
     uint stops = side < 2u ? 9u : 5u;
     if (possible) {
         for (uint zone = lane / 32u; zone < stops; zone += 2u) {
-            if (border_fills_zone(side, ray, zone, reference)) {
+            if (border_fills_zone(path, zone, reference)) {
                 atomicOr(border_zone_masks[9u * side + zone], 1u << ray);
             }
         }
@@ -691,17 +738,16 @@ uvec4 detect_border_margins(uint tid) {
         // shared step at the same depth, as on a straight matte boundary.
         for (uint sample_id = lane / 32u; sample_id < 5u; sample_id += 2u) {
             uint depth = count * 32u + sample_id * 8u;
-            if (border_ray_has_step(side, ray, depth, reference)) {
-                atomicAdd(border_step_votes[5u * side + sample_id], 1u);
+            if (border_ray_has_step(path, depth, reference)) {
+                atomicOr(border_step_masks[5u * side + sample_id], 1u << ray);
             }
         }
     }
     barrier();
     if (lane == 0u) {
-        uint first = 5u * side;
-        uint strong = max(max(border_step_votes[first], border_step_votes[first + 1u]),
-                          max(border_step_votes[first + 2u], border_step_votes[first + 3u]));
-        border_confirmed[side] = uint(max(strong, border_step_votes[first + 4u]) >= 11u);
+        bool dark = reference <= BORDER_NEAR_BLACK;
+        border_dark[side] = uint(dark);
+        border_confirmed[side] = uint(border_straight_step(side, dark));
     }
     barrier();
     if (tid != 0u) {
