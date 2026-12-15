@@ -972,8 +972,9 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
 
 void hook() {
     uint lane = gl_LocalInvocationIndex;
-    uint first = lane * 4u;
-    for (uint offset = 0u; offset < 4u; ++offset) {
+    const uint bins_per_lane = uint(metered_histogram.length()) / gl_WorkGroupSize.x;
+    uint first = lane * bins_per_lane;
+    for (uint offset = 0u; offset < bins_per_lane; ++offset) {
         metered_histogram[first + offset] = 0u;
     }
     measure_borders(lane);
@@ -1038,9 +1039,11 @@ const float weights[radius + 1] = float[](
 );
 #endif
 
-const int tile_width = 16 + 2 * radius;
+const int BLUR_BLOCK_SIZE = int(gl_WorkGroupSize.x);
+const uint BLUR_THREAD_COUNT = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+const int tile_width = BLUR_BLOCK_SIZE + 2 * radius;
 shared vec2 tile[tile_width * tile_width];
-shared vec2 horizontal_tile[16 * tile_width];
+shared vec2 horizontal_tile[BLUR_BLOCK_SIZE * tile_width];
 
 vec2 filter_horizontal(int center) {
     const int stride = 1;
@@ -1053,7 +1056,7 @@ vec2 filter_horizontal(int center) {
 }
 
 vec2 filter_vertical(int center) {
-    const int stride = 16;
+    const int stride = BLUR_BLOCK_SIZE;
     vec2 sum = horizontal_tile[center] * weights[0];
     for (int tap = 1; tap <= radius; ++tap) {
         sum += (horizontal_tile[center - tap * stride] +
@@ -1064,21 +1067,21 @@ vec2 filter_vertical(int center) {
 
 void hook() {
     uint tid = gl_LocalInvocationIndex;
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(radius);
-    for (uint i = tid; i < uint(tile_width * tile_width); i += 256u) {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * BLUR_BLOCK_SIZE - ivec2(radius);
+    for (uint i = tid; i < uint(tile_width * tile_width); i += BLUR_THREAD_COUNT) {
         ivec2 p = origin + ivec2(int(i) % tile_width, int(i) / tile_width);
         p = clamp(p, ivec2(0), ivec2(METERING_size) - 1);
         tile[i] = METERING_mul * texelFetch(METERING_raw, p, 0).xy;
     }
     barrier();
-    for (uint i = tid; i < uint(16 * tile_width); i += 256u) {
-        int center = (int(i) / 16) * tile_width + int(i) % 16 + radius;
+    for (uint i = tid; i < uint(BLUR_BLOCK_SIZE * tile_width); i += BLUR_THREAD_COUNT) {
+        int center = (int(i) / BLUR_BLOCK_SIZE) * tile_width + int(i) % BLUR_BLOCK_SIZE + radius;
         horizontal_tile[i] = filter_horizontal(center);
     }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 local = ivec2(gl_LocalInvocationID.xy);
-    int center = (local.y + radius) * 16 + local.x;
+    int center = (local.y + radius) * BLUR_BLOCK_SIZE + local.x;
     imageStore(out_image, p, vec4(filter_vertical(center), 0.0, 1.0));
 }
 
@@ -1097,7 +1100,12 @@ const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_SIZE = 32u;
 const uvec2 METERING_MAP_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * MATRIX_ZONE_SIZE;
 
-shared uint shistogram[1024];
+const uint MATRIX_ZONE_SAMPLE_SIDE = MATRIX_ZONE_SIZE / 2u;
+const uint MATRIX_ZONE_SAMPLE_COUNT = MATRIX_ZONE_SAMPLE_SIDE * MATRIX_ZONE_SAMPLE_SIDE;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+
+shared uint shistogram[METERING_HISTOGRAM_SIZE];
 shared uint smax_rgb;
 
 float sanitize_bounded(float value, float lower_bound, float upper_bound) {
@@ -1106,14 +1114,21 @@ float sanitize_bounded(float value, float lower_bound, float upper_bound) {
 
 // Round sanitized PQ to a 12-bit code, then group four codes per histogram
 // bin. Sanitize before conversion so every input to uint() is in range.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
-uint to_uint(float x) {
-    return uint(sanitize_bounded(x, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+
+uint metering_bin_from_code(uint code) {
+    return code >> METERING_BIN_SHIFT;
+}
+
+uint pq_to_uint(float value) {
+    return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
 uint to_histogram_bin(float x) {
-    return to_uint(x) >> 2u;
+    return metering_bin_from_code(pq_to_uint(x));
 }
 
 // Each lane reads a complete 2x2 quad from the fixed 512x288 map.
@@ -1135,7 +1150,7 @@ void fetch_metering_quad(
 }
 
 void clear_workgroup_histogram(uint tid) {
-    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+    for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         shistogram[tid + offset] = 0u;
     }
     if (tid == 0u) {
@@ -1178,7 +1193,7 @@ void accumulate_workgroup_peak(vec4 maxima) {
 }
 
 void merge_workgroup_histogram(uint tid) {
-    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+    for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         uint bin = tid + offset;
         uint count = shistogram[bin];
         if (count > 0u) {
@@ -1194,8 +1209,8 @@ void merge_workgroup_histogram(uint tid) {
 
 // Each of the 16x9 zones publishes the trimmed PQ mean and P90 minus P10
 // bin distance of its active samples. The spread is normalized by 63.
-const uint MATRIX_ZONE_SAMPLE_COUNT = 16u * 16u;
-const uint MATRIX_ZONE_HISTOGRAM_SIZE = 64u;
+const uint MATRIX_ZONE_HISTOGRAM_BITS = 6u;
+const uint MATRIX_ZONE_HISTOGRAM_SIZE = 1u << MATRIX_ZONE_HISTOGRAM_BITS;
 
 // Each bin packs the count in 9 low bits and the sum in 23 high bits.
 // The zone has at most 256 samples and 256 * 32767 fits in the sum field.
@@ -1205,12 +1220,11 @@ const uint MATRIX_ZONE_COUNT_MASK =
 
 // Map 15-bit values to 64 bins independently of the packed count field.
 const uint MATRIX_ZONE_VALUE_BITS = 15u;
-const uint MATRIX_ZONE_HISTOGRAM_BITS = 6u;
 const uint MATRIX_ZONE_HISTOGRAM_SHIFT =
     MATRIX_ZONE_VALUE_BITS - MATRIX_ZONE_HISTOGRAM_BITS;
 
 // Full scale of the 15-bit code one sample contributes.
-const float MATRIX_ZONE_VALUE_SCALE = 32767.0;
+const float MATRIX_ZONE_VALUE_SCALE = float((1u << MATRIX_ZONE_VALUE_BITS) - 1u);
 const float MATRIX_ZONE_TRIM_PERCENTILE = 0.05;
 const float MATRIX_ZONE_LOW_PERCENTILE = 0.10;
 const float MATRIX_ZONE_HIGH_PERCENTILE = 0.90;
@@ -1423,10 +1437,18 @@ void hook() {
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 // Histogram statistics.
-const uint METERING_HISTOGRAM_SIZE = 1024u;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_WIDTH = 1u << METERING_BIN_SHIFT;
+const uint METERING_BIN_LAST = METERING_BIN_WIDTH - 1u;
+const float METERING_BIN_CENTER = 0.5 * float(METERING_BIN_LAST);
+
+// The scan reads one uvec4 per thread, independent of the PQ bin width.
 const uint METERING_REDUCTION_SIZE = 256u;
 const uint METERING_BINS_PER_THREAD = METERING_HISTOGRAM_SIZE / METERING_REDUCTION_SIZE;
 
@@ -1461,6 +1483,23 @@ shared float average_partial[METERING_REDUCTION_SIZE];
 shared float histogram_average;
 
 shared vec2 matrix_partial[METERING_REDUCTION_SIZE];
+
+// Use the exact center for averages and the upper middle code for integer ranks.
+uint metering_bin_first_code(uint bin) {
+    return bin << METERING_BIN_SHIFT;
+}
+
+uint metering_bin_last_code(uint bin) {
+    return min(metering_bin_first_code(bin) + METERING_BIN_LAST, uint(METERING_CODE_SCALE));
+}
+
+uint metering_bin_center_code(uint bin) {
+    return min(metering_bin_first_code(bin) + METERING_BIN_WIDTH / 2u, uint(METERING_CODE_SCALE));
+}
+
+float metering_bin_center_pq(uint bin) {
+    return (float(metering_bin_first_code(bin)) + METERING_BIN_CENTER) / METERING_CODE_SCALE;
+}
 
 uvec4 load_histogram_block(uint first) {
     return uvec4(
@@ -1515,7 +1554,7 @@ float global_histogram_average_partial(
         uint retained_through = clamp(next, targets.x, targets.y);
         uint retained = retained_through - retained_before;
         retained_before = retained_through;
-        float value = (float((first + i) << 2u) + 1.5) / METERING_CODE_SCALE;
+        float value = metering_bin_center_pq(first + i);
         sum += value * float(retained);
         cumulative = next;
     }
@@ -1717,19 +1756,19 @@ void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
     uint median = percentile_target(total, METERING_MEDIAN_PERCENTILE);
     uint diffuse = percentile_target(total, METERING_DIFFUSE_WHITE_PERCENTILE);
     if (cumulative_before < black && black <= cumulative) {
-        metered_min_i = find_percentile_bin(first, prefix, black) << 2u;
+        metered_min_i = metering_bin_first_code(find_percentile_bin(first, prefix, black));
     }
     if (cumulative_before < white && white <= cumulative) {
         uint index = find_percentile_bin(first, prefix, white);
-        metered_max_i = min((index << 2u) + 3u, uint(METERING_CODE_SCALE));
+        metered_max_i = metering_bin_last_code(index);
     }
     if (cumulative_before < median && median <= cumulative) {
         uint index = find_percentile_bin(first, prefix, median);
-        metered_median_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
+        metered_median_i = metering_bin_center_code(index);
     }
     if (cumulative_before < diffuse && diffuse <= cumulative) {
         uint index = find_percentile_bin(first, prefix, diffuse);
-        metered_diffuse_white_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
+        metered_diffuse_white_i = metering_bin_center_code(index);
     }
 }
 
@@ -1936,18 +1975,29 @@ bool dsm_valid_pq(float value) {
     return all(bvec3(dsm_finite(value), value >= 0.0, value <= 1.0));
 }
 
+const uint METERING_CODE_BITS = 12u;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+
+uint metering_bin_from_code(uint code) {
+    return code >> METERING_BIN_SHIFT;
+}
+
+// The calibrated scene model uses normalized bin centers on the histogram grid.
+float dsm_percentile_pq(uint code) {
+    return (float(metering_bin_from_code(code)) + 0.5) / float(METERING_HISTOGRAM_SIZE);
+}
+
 vec4 dsm_observation() {
-    // Recover the 10-bit histogram bins from their 12-bit PQ centers.
-    uint p50 = metered_median_i >> 2u;
-    uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
     float matrix = metered_matrix_average;
     bool matrix_valid = all(bvec3(metered_scene_matrix > 0u, metered_matrix_blend > 0.0,
                                   dsm_valid_pq(matrix)));
     vec4 observation = (vec4(
         metered_histogram_average,
-        (float(p50) + 0.5) / 1024.0,
-        (float(p80) + 0.5) / 1024.0,
+        dsm_percentile_pq(metered_median_i),
+        dsm_percentile_pq(metered_diffuse_white_i),
         matrix_valid ? matrix : 0.5
     ) - 0.5) * 10.0;
     // Impute a missing matrix average with the histogram average plus a
@@ -2463,7 +2513,8 @@ float metadata_nits_to_pq(float value) {
 }
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 float to_float(uint x) {
     return float(x) / METERING_CODE_SCALE;
@@ -4481,7 +4532,7 @@ vec3 sample_vectorscope_input() {
     uvec2 cell = gl_GlobalInvocationID.xy;
     uvec2 phase = (cell + 2u * cell.yx + 1u) & 7u;
     vec2 offset = (vec2(phase) + 0.5) / 8.0;
-    const vec2 grid = vec2(256.0, 144.0);
+    const vec2 grid = vec2(uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * gl_WorkGroupSize.xy);
     vec2 position = (vec2(cell) + offset) / grid;
     if (HOOKED_size.y > HOOKED_size.x) {
         position = vec2(position.y, 1.0 - position.x);
@@ -4867,7 +4918,9 @@ float guide_lightness(ivec2 pixel) {
 
 const float CURVE_MIDPOINT = 0.5;
 const int DETAIL_RADIUS = 9;
-const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
+const int DETAIL_BLOCK_SIZE = int(gl_WorkGroupSize.x);
+const uint DETAIL_THREAD_COUNT = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+const int DETAIL_TILE = DETAIL_BLOCK_SIZE + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
 
 float detail_range_width(float tone, float white) {
@@ -4901,8 +4954,8 @@ void add_detail_pair(int i, int offset, float spatial, float inv_range,
 
 void hook() {
     ivec2 size = imageSize(out_image);
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
-    for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += 256u) {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * DETAIL_BLOCK_SIZE - DETAIL_RADIUS;
+    for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += DETAIL_THREAD_COUNT) {
         ivec2 p = origin + ivec2(i % uint(DETAIL_TILE), i / uint(DETAIL_TILE));
         // -1 is outside the range kernel of every valid tone. A pair with
         // a missing neighbor then has zero weight in both sums.
@@ -5438,7 +5491,8 @@ vec4 hook() {
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 float to_float(uint x) {
     return float(x) / METERING_CODE_SCALE;
