@@ -827,6 +827,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -840,20 +841,24 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
     return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
+// Keep border confirmation independent of the output smoothing controls.
 const float REGION_CONFIRM_SECONDS = 0.25;
-const float REGION_HOLD_SECONDS = 0.125;
+const float REGION_HOLD_SECONDS = REGION_CONFIRM_SECONDS * 0.5;
+const float REGION_MAX_GAP = 0.5;
+const float REGION_MAX_CADENCE_TOLERANCE = 0.5;
+const float REGION_CADENCE_TOLERANCE_RATIO = 0.25;
 
 // Each edge can gain zones, reveal picture, or briefly lose its step to
 // an obstruction. A shorter confirmed margin always reveals picture now.
@@ -873,7 +878,7 @@ uvec4 resolve_active_margins(
 }
 
 void update_active_region(FrameContext frame, uvec2 size, BorderObservation candidate, uint role) {
-    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, 0.5, 1e-6);
+    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, REGION_MAX_GAP);
     bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
     uint packed_candidate = pack_margins(candidate.margin);
     bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
@@ -885,7 +890,8 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
     } else if (pts_advanced) {
         // PTS is the only playback clock. Repeated slow steps establish cadence
         // after the first long gap resets the crop. Redraws keep the last step.
-        float tolerance = min(0.5, 0.25 * region_interval);
+        float tolerance = min(REGION_MAX_CADENCE_TOLERANCE,
+                              REGION_CADENCE_TOLERANCE_RATIO * region_interval);
         history_restarted = step.event == TIME_GAP && abs(step.elapsed - region_interval) > tolerance;
         region_interval = step.elapsed;
     }
@@ -1782,7 +1788,6 @@ const float DSM_CONTAMINATION = 0.02;
 const float DSM_SHOT_SECONDS = 5.0;
 const float DSM_SHORT_SECONDS = 0.15;
 const float DSM_MAX_GAP = 1.0;
-const float DSM_PTS_EPSILON = 1e-6;
 const float DSM_CUT_PROBABILITY = 0.95;
 
 shared vec4 dsm_z;
@@ -1815,6 +1820,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -1828,12 +1834,12 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
@@ -1961,8 +1967,7 @@ void dsm_prepare(FrameContext frame) {
         return;
     }
     TemporalStep step = evaluate_temporal_step(
-        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts),
-        DSM_MAX_GAP, DSM_PTS_EPSILON
+        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP
     );
     dsm_z = dsm_observation();
     dsm_operation = dsm_history_action(
@@ -2106,15 +2111,14 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     // At low frame rates, allow the next observation to confirm a cut.
     float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
-        if (dsm_ages[i] <= confirmation_window + DSM_PTS_EPSILON) {
+        if (dsm_ages[i] <= confirmation_window + PTS_EPSILON) {
             float mass = exp(dsm_logits[i] - posterior.log_total);
-            if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
+            if (dsm_ages[i] <= DSM_SHORT_SECONDS + PTS_EPSILON) {
                 short_mass += mass;
             }
             // Require a second observation and exclude every hypothesis
             // already present when the last event (or bootstrap) was accepted.
-            if (dsm_ages[i] > DSM_PTS_EPSILON &&
-                dsm_ages[i] < accepted_age - DSM_PTS_EPSILON) {
+            if (dsm_ages[i] > PTS_EPSILON && dsm_ages[i] < accepted_age - PTS_EPSILON) {
                 confirmed_mass += mass;
                 if (mass > peak_mass) {
                     peak_mass = mass;
@@ -2288,7 +2292,7 @@ const float TEMPORAL_MIN_TIME_CONSTANT = 1.0 / 240.0;
 // become a large nonlinear luminance change. Manual exposure remains direct.
 const float EXPOSURE_RISE_TIME_SCALE = 0.50;
 const float EXPOSURE_FALL_TIME_SCALE = 0.35;
-const float EXPOSURE_PTS_EPSILON = 1e-6;
+
 // IMQ soft threshold in EV. Covariance is dimensionless, normalized so its
 // unweighted continuous-time equilibrium is one; there is no reference fps.
 const float EXPOSURE_WOLF_OUTLIER_EV = 0.5;
@@ -2304,8 +2308,10 @@ const float EXPOSURE_PROTECTION_TARGET_STEP_EV = 0.2;
 const float EXPOSURE_PROTECTION_ONSET = 0.75;
 
 // Phase 0..1 controls the fade. The extra half unit holds full protection
-// for up to 62.5 ms before the 125 ms release, regardless of frame rate.
-const float EXPOSURE_PROTECTION_RELEASE_SECONDS = 0.125;
+// for up to half a release interval before the fade begins.
+const float EXPOSURE_PROTECTION_RELEASE_SCALE = 0.375;
+const float EXPOSURE_PROTECTION_RELEASE_MIN_SECONDS = 0.0625;
+const float EXPOSURE_PROTECTION_RELEASE_MAX_SECONDS = 0.25;
 const float EXPOSURE_PROTECTION_MAX_PHASE = 1.5;
 const float EXPOSURE_PROTECTION_HOLD_EV = 0.1;
 
@@ -2316,7 +2322,6 @@ const float CURVE_TEMPORAL_RESPONSE_TIME_SCALE = 0.0625;
 // Compute the PTS-derived coefficients once per frame. Every LUT sample
 // uses the same pair for display and history.
 const float CURVE_TEMPORAL_TIME_SCALE = 0.35;
-const float CURVE_TEMPORAL_PTS_EPSILON = 1e-6;
 
 bool finite_float(float value) {
     return !isnan(value) && !isinf(value);
@@ -2718,6 +2723,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -2731,12 +2737,12 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
@@ -2807,8 +2813,7 @@ ObservationAvailability read_observation_availability() {
 OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured) {
     bool current = all(bvec4(measured, temporal_stable_scene_change > 0u,
                              scene_observation_valid > 0u, frame.valid_pts)) &&
-                   abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <=
-                       EXPOSURE_PTS_EPSILON;
+                   abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <= PTS_EPSILON;
     if (!current) {
         return OutputSceneResponse(false, false, 0.0, 0.0, 0.0, 0.0);
     }
@@ -2860,7 +2865,7 @@ ExposurePolicy exposure_policy(
                             previous.variance > 0.0));
     bool valid = !reset && previous.valid && usable;
     TemporalStep step = evaluate_temporal_step(
-        frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
+        frame, valid, previous.pts, temporal_stable_duration
     );
     uint action = output_history_action(
         step, target == previous.target, direct, false, scene.hard_cut
@@ -2868,7 +2873,7 @@ ExposurePolicy exposure_policy(
     // Only a consecutive, advancing pair can reconstruct the start of the
     // new shot from the one raw target we retain. Never reuse the old EV.
     bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE && scene.hard_cut &&
-                   abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
+                   abs(scene.boundary_age - step.elapsed) <= PTS_EPSILON;
     return ExposurePolicy(action, step.elapsed, aligned ? scene.boundary_probability : 0.0);
 }
 
@@ -2983,6 +2988,13 @@ float exposure_protection_trigger(float target_step, float error_ev, float log_b
     return clamp(phase, 0.0, EXPOSURE_PROTECTION_MAX_PHASE);
 }
 
+// Bound the response to a transient even at the extremes of output smoothing.
+float exposure_protection_release_seconds() {
+    return clamp(temporal_stable_duration * EXPOSURE_PROTECTION_RELEASE_SCALE,
+                 EXPOSURE_PROTECTION_RELEASE_MIN_SECONDS,
+                 EXPOSURE_PROTECTION_RELEASE_MAX_SECONDS);
+}
+
 float protect_auto_exposure(
     ExposureHistory previous, ExposurePolicy policy, float target, OutputSceneResponse scene
 ) {
@@ -2997,8 +3009,7 @@ float protect_auto_exposure(
     );
     // Release by elapsed time, ending early as the target returns to the
     // filtered level. A new event can renew protection during the fade.
-    float remaining = previous.protection_phase -
-                      policy.elapsed / EXPOSURE_PROTECTION_RELEASE_SECONDS;
+    float remaining = previous.protection_phase - policy.elapsed / exposure_protection_release_seconds();
     // Keep the original 0.1 EV hold point, fading out below it.
     float mismatch = 2.0 * abs(error_ev) / EXPOSURE_PROTECTION_HOLD_EV - 1.0;
     return max(trigger, min(remaining, mismatch));
@@ -3172,7 +3183,7 @@ CurvePolicy update_curve_history(
 ) {
     TemporalStep step = evaluate_temporal_step(
         frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
-        temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
+        temporal_stable_duration
     );
     if (step.event == TIME_ADVANCE) {
         step.elapsed = min(step.elapsed + curve_deferred_time, temporal_stable_duration);
