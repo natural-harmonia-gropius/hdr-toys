@@ -4209,6 +4209,11 @@ bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
     return boundary_rgb_is_valid(boundary_inverse_rgb(ratio, lightness_index));
 }
 
+// Bracket spacing and refinement accuracy apply to the boundary LUT only.
+const int BOUNDARY_BRACKET_STEPS = 8;
+const int BOUNDARY_BISECTION_STEPS = 12;
+const float BOUNDARY_STORAGE_SCALE = 0.999;
+
 float find_chroma_boundary(vec2 direction, int lightness_index) {
     vec2 bounds = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) /
                   max(abs(direction), vec2(1e-6));
@@ -4219,8 +4224,8 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     bool found_boundary = false;
     // Bracket the first invalid probe along this hue ray, then bisect.
     // An invalid interval between probes can be missed.
-    for (int step_index = 1; step_index <= 8; step_index++) {
-        float probe = ratio_max * (float(step_index) / 8.0);
+    for (int step_index = 1; step_index <= BOUNDARY_BRACKET_STEPS; step_index++) {
+        float probe = ratio_max * (float(step_index) / float(BOUNDARY_BRACKET_STEPS));
         if (!boundary_ratio_is_valid(direction * probe, lightness_index)) {
             upper = probe;
             found_boundary = true;
@@ -4229,7 +4234,7 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
         lower = probe;
     }
     if (found_boundary) {
-        for (int iteration = 0; iteration < 12; iteration++) {
+        for (int iteration = 0; iteration < BOUNDARY_BISECTION_STEPS; iteration++) {
             float middle = 0.5 * (lower + upper);
             if (boundary_ratio_is_valid(direction * middle, lightness_index)) {
                 lower = middle;
@@ -4297,7 +4302,7 @@ void hook() {
     // Leave room for rounding when the scalar boundary texture is half-float.
     // Interpolation can still overestimate a curved boundary; the final pass
     // validates its actual RGB result and handles that case separately.
-    vec4 value = vec4(boundary * 0.999, 0.0, 0.0, 1.0);
+    vec4 value = vec4(boundary * BOUNDARY_STORAGE_SCALE, 0.0, 0.0, 1.0);
     imageStore(out_image, position, value);
     if (position.x == 0) {
         imageStore(out_image, ivec2(BOUNDARY_HUE_INTERVALS, position.y), value);
@@ -4751,6 +4756,8 @@ vec3 metric_label_color(uint source) {
 
 const uint FORMAT_NITS = 0u;
 const uint FORMAT_EV = 1u;
+const float EXPOSURE_EV_LIMIT = 64.0;
+const uint PREVIEW_ENDPOINT_BITS = 16u;
 
 // Indexed by METRIC_* in the publisher. Group boundaries are slot indices,
 // so omitted rows never leave holes or extra gaps in the compacted panel.
@@ -4777,7 +4784,7 @@ struct MetricNumber {
 
 MetricNumber format_metric_number(float raw, uint format) {
     float value = format == FORMAT_NITS ? pq_eotf(raw) : raw;
-    float limit = format == FORMAT_EV ? 64.0 : 10000.0;
+    float limit = format == FORMAT_EV ? EXPOSURE_EV_LIMIT : pw;
     float magnitude = abs(value);
     uint rounded = magnitude >= 0.0 ? uint(min(magnitude, limit) * 100.0 + 0.5) : 0u;
     return MetricNumber(rounded, value < 0.0 && rounded != 0u);
@@ -4831,7 +4838,7 @@ void hook() {
         // Keep the PQ12 endpoints in separate 16-bit halves so the overlay
         // can read the full highlight policy in one vector per pixel.
         preview_highlight_inputs = uvec4(
-            metered_min_i | (metered_max_i << 16u),
+            metered_min_i | (metered_max_i << PREVIEW_ENDPOINT_BITS),
             metered_avg_i, metered_active_margins, metered_show_matrix
         );
     }
@@ -4944,6 +4951,7 @@ const int DETAIL_BLOCK_SIZE = int(gl_WorkGroupSize.x);
 const uint DETAIL_THREAD_COUNT = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
 const int DETAIL_TILE = DETAIL_BLOCK_SIZE + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
+const float DETAIL_GUIDE_MARGIN = 0.001;
 
 float detail_range_width(float tone, float white) {
     return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
@@ -4956,7 +4964,7 @@ shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
 float detail_guide_cutoff() {
     float earliest = CURVE_MIDPOINT * output_max_tone;
     float lower = earliest - detail_range_width(earliest, output_max_tone);
-    return min(0.5 * earliest, lower - 0.001 * output_max_tone);
+    return min(0.5 * earliest, lower - DETAIL_GUIDE_MARGIN * output_max_tone);
 }
 
 // Accumulate curvature from opposite sides. A straight ramp cancels, a
@@ -5374,6 +5382,9 @@ vec2 constrain_chroma(vec2 chroma, ReverseSlice slice) {
     return chroma * (mapped_chroma / magnitude);
 }
 
+// Each fallback step samples the reverse LUT for one out-of-gamut pixel.
+const int CHROMA_FALLBACK_STEPS = 12;
+
 vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
     vec3 rgb = sample_reverse_lut(slice, chroma);
     if (chroma_correction_is_valid(chroma, slice, rgb)) {
@@ -5388,7 +5399,7 @@ vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
         ? neutral : vec3(0.0);
     float lower_scale = 0.0;
     float upper_scale = 1.0;
-    for (int iteration = 0; iteration < 12; iteration++) {
+    for (int iteration = 0; iteration < CHROMA_FALLBACK_STEPS; iteration++) {
         float middle_scale = 0.5 * (lower_scale + upper_scale);
         vec2 candidate_chroma = chroma * middle_scale;
         vec3 candidate_rgb = sample_reverse_lut(slice, candidate_chroma);
@@ -5423,13 +5434,17 @@ vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float cont
     return chroma * contrast_gain * attenuation;
 }
 
+// Shoulder width and signal floor are fractions of display white in tone units.
+const float DETAIL_SHOULDER_WIDTH = 0.15;
+const float DETAIL_SIGNAL_FLOOR = 0.004;
+const float DETAIL_FULL_SIGNAL_MULTIPLE = 3.0;
+const float DETAIL_RANGE_SCALE = 0.12;
+
 float highlight_detail_weight(float tone, float white) {
     float knee = curve_highlight_knee(white);
-    float shoulder = smoothstep(knee, knee + max(0.15 * white, 1e-5), tone);
+    float shoulder = smoothstep(knee, knee + max(DETAIL_SHOULDER_WIDTH * white, 1e-5), tone);
     return detail_recovery * shoulder;
 }
-
-const float DETAIL_RANGE_SCALE = 0.12;
 
 float detail_range_width(float tone, float white) {
     return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
@@ -5454,7 +5469,7 @@ float sample_highlight_band(float tone, float white) {
 
 float recover_highlight_lightness(float tone, float mapped, float weight, DisplayRange display) {
     float detail = sample_highlight_band(tone, display.white);
-    float detail_floor = max(0.004 * display.white, 1e-6);
+    float detail_floor = max(DETAIL_SIGNAL_FLOOR * display.white, 1e-6);
     if (abs(detail) <= detail_floor) {
         return mapped;
     }
@@ -5465,7 +5480,7 @@ float recover_highlight_lightness(float tone, float mapped, float weight, Displa
     float mapped_band = sign(detail) * (mapped - mapped_base);
     float target = abs(detail) * min(curve_middle_slope(), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
-    float signal = smoothstep(detail_floor, 3.0 * detail_floor, abs(detail));
+    float signal = smoothstep(detail_floor, DETAIL_FULL_SIGNAL_MULTIPLE * detail_floor, abs(detail));
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
@@ -5557,6 +5572,8 @@ const uvec2 PREVIEW_MATRIX_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS);
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
 const float PREVIEW_ZONE_WEIGHT_MAX = 1.0 + METERING_MATRIX_SPATIAL_SCALE;
+const uint PREVIEW_ENDPOINT_BITS = 16u;
+const uint PREVIEW_ENDPOINT_MASK = (1u << PREVIEW_ENDPOINT_BITS) - 1u;
 
 // Layout units are output pixels at a short edge of 1080.
 float preview_scale() {
@@ -5593,9 +5610,9 @@ float stroke_coverage(float signed_distance, float width) {
 // The numeric panel independently reports the values chosen for the output.
 vec4 draw_highlights(float value, float pq_span, uvec2 levels, bool show_matrix) {
     const float tolerance = 5.0 * JND;
-    float high = to_float(levels.x >> 16u) - tolerance;
+    float high = to_float(levels.x >> PREVIEW_ENDPOINT_BITS) - tolerance;
     float average = to_float(levels.y);
-    float low = to_float(levels.x & 0xffffu) + tolerance;
+    float low = to_float(levels.x & PREVIEW_ENDPOINT_MASK) + tolerance;
     if (pq_span == 0.0) {
         vec3 matches = vec3(step(high, value),
                             float(show_matrix && abs(value - average) < tolerance),
