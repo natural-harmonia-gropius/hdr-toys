@@ -564,22 +564,63 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 
 // Determine the active picture before spatial smoothing spreads the matte
 // into the image. Measurements and preview share the accepted rectangle.
-// Each margin counts whole 32x32 zones from its edge of the 512x288 map.
+// Each margin counts whole zones from its edge of the metering map.
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uint MATRIX_ZONE_SIZE = 32u;
+const uvec2 METERING_MAP_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * MATRIX_ZONE_SIZE;
+const uvec2 REGION_MIN_ACTIVE_ZONES = uvec2(4u, 3u);
+const uvec2 REGION_MAX_MARGINS =
+    uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) - REGION_MIN_ACTIVE_ZONES;
+
+// One mask bit per ray. Each side processes two sets of rays in parallel.
+const uint BORDER_SIDE_COUNT = 4u;
+const uint BORDER_RAY_COUNT = 32u;
+const uint BORDER_LANES_PER_SIDE = 64u;
+const uint BORDER_RAY_GROUPS = BORDER_LANES_PER_SIDE / BORDER_RAY_COUNT;
+const uint BORDER_RAY_STRATUM = 8u;
+const uint BORDER_HALF_RAYS = BORDER_RAY_COUNT / 2u;
+const uint BORDER_HALF_MASK = (1u << BORDER_HALF_RAYS) - 1u;
+const uint BORDER_CENTER_INSET = 4u;
+const uint BORDER_FLANK_INSET = 2u;
+const uint BORDER_FLANK_WIDTH = 6u;
+const uint BORDER_FLANK_MASK = (1u << BORDER_FLANK_WIDTH) - 1u;
+const uint BORDER_FIRST_FLANK = BORDER_FLANK_MASK << BORDER_FLANK_INSET;
+const uint BORDER_LAST_FLANK =
+    BORDER_FLANK_MASK << (BORDER_RAY_COUNT - BORDER_FLANK_INSET - BORDER_FLANK_WIDTH);
+
+// Include the midpoint zone and both ends of the step search interval.
+const uint BORDER_X_STOPS = MATRIX_ZONE_COLUMNS / 2u + 1u;
+const uint BORDER_Y_STOPS = MATRIX_ZONE_ROWS / 2u + 1u;
+const uint BORDER_ZONE_STRIDE = max(BORDER_X_STOPS, BORDER_Y_STOPS);
+const uint BORDER_STEP_STRIDE = 8u;
+const uint BORDER_STEP_COUNT = MATRIX_ZONE_SIZE / BORDER_STEP_STRIDE + 1u;
+const uint BORDER_STEP_OFFSET = BORDER_STEP_STRIDE / 2u;
+
+const int BORDER_OUTER_MIN_VOTES = 26;
+const uint BORDER_CENTER_MIN_VOTES = 22u;
+const int BORDER_ZONE_MIN_VOTES = 20;
+const int BORDER_SUPPORT_MIN_VOTES = 12;
+const int BORDER_STEP_MIN_VOTES = 22;
+const int BORDER_DARK_STEP_MIN_VOTES = 11;
+const int BORDER_HALF_MIN_VOTES = 2;
+const int BORDER_FLANK_MIN_VOTES = 5;
+
 const float JND = 1.0 / 720.0;
 const float BORDER_FLAT_TOLERANCE = 3 * JND;
 const float BORDER_STEP_MIN = 7 * JND;
 const float BORDER_NEAR_BLACK = 0.10;
 const float BORDER_DARK_TOLERANCE = 7 * JND;
 
-shared float border_outer[128];
-shared uint border_outer_mask[4];
-shared uint border_center_support[4];
-shared uint border_zone_masks[36];
-shared uint border_zone_count[4];
-shared uint border_support[4];
-shared uint border_step_masks[20];
-shared float border_reference[4];
-shared uint border_confirmed[4];
+shared float border_outer[BORDER_SIDE_COUNT * BORDER_RAY_COUNT];
+shared uint border_outer_mask[BORDER_SIDE_COUNT];
+shared uint border_center_support[BORDER_SIDE_COUNT];
+shared uint border_zone_masks[BORDER_SIDE_COUNT * BORDER_ZONE_STRIDE];
+shared uint border_zone_count[BORDER_SIDE_COUNT];
+shared uint border_support[BORDER_SIDE_COUNT];
+shared uint border_step_masks[BORDER_SIDE_COUNT * BORDER_STEP_COUNT];
+shared float border_reference[BORDER_SIDE_COUNT];
+shared uint border_confirmed[BORDER_SIDE_COUNT];
 
 // Every probe on a ray follows the same inward normal.
 struct BorderRay {
@@ -588,13 +629,16 @@ struct BorderRay {
 };
 
 BorderRay border_ray(uint side, uint ray) {
-    uint span = side < 2u ? 288u : 512u;
-    int along = int((8u * ray + 1u + (5u * ray) % 7u) * span / 256u);
+    uint span = side < 2u ? METERING_MAP_SIZE.y : METERING_MAP_SIZE.x;
+    // Jitter each ray within its stratum, away from the endpoints.
+    uint phase = (5u * ray) % (BORDER_RAY_STRATUM - 1u);
+    int along = int((BORDER_RAY_STRATUM * ray + 1u + phase) * span /
+                    (BORDER_RAY_STRATUM * BORDER_RAY_COUNT));
     int inward = (side & 1u) == 0u ? 1 : -1;
     if (side < 2u) {
-        return BorderRay(ivec2(side == 0u ? 0 : 511, along), ivec2(inward, 0));
+        return BorderRay(ivec2(side == 0u ? 0 : int(METERING_MAP_SIZE.x) - 1, along), ivec2(inward, 0));
     }
-    return BorderRay(ivec2(along, side == 2u ? 0 : 287), ivec2(0, inward));
+    return BorderRay(ivec2(along, side == 2u ? 0 : int(METERING_MAP_SIZE.y) - 1), ivec2(0, inward));
 }
 
 float border_probe(BorderRay path, uint depth) {
@@ -603,7 +647,7 @@ float border_probe(BorderRay path, uint depth) {
 }
 
 float border_edge_reference(uint side) {
-    uint i = side * 32u;
+    uint i = side * BORDER_RAY_COUNT;
     float a = border_outer[i + 3u];
     float b = border_outer[i + 9u];
     float c = border_outer[i + 15u];
@@ -617,13 +661,15 @@ float border_edge_reference(uint side) {
 bool border_covered(uint mask, int required) {
     // Keep independent votes from both flanks when text covers the center.
     return bitCount(mask) >= required ||
-           (bitCount(mask & 0x000000fcu) >= 5 && bitCount(mask & 0x3f000000u) >= 5);
+           (bitCount(mask & BORDER_FIRST_FLANK) >= BORDER_FLANK_MIN_VOTES &&
+            bitCount(mask & BORDER_LAST_FLANK) >= BORDER_FLANK_MIN_VOTES);
 }
 
 bool border_fills_zone(BorderRay path, uint zone, float reference) {
-    uint last = (zone + 1u) * 32u - 1u;
+    uint depth = (zone + 1u) * MATRIX_ZONE_SIZE;
+    uint last = depth - 1u;
     // A matching endpoint alone can hide picture detail inside the strip.
-    if (abs(border_probe(path, last - 15u) - reference) > BORDER_FLAT_TOLERANCE) {
+    if (abs(border_probe(path, depth - MATRIX_ZONE_SIZE / 2u) - reference) > BORDER_FLAT_TOLERANCE) {
         return false;
     }
     float residual = abs(border_probe(path, last) - reference);
@@ -633,8 +679,8 @@ bool border_fills_zone(BorderRay path, uint zone, float reference) {
     // Filtering can lift several texels just inside a black matte. Allow
     // that shoulder only when it is small relative to the picture step.
     if (reference <= BORDER_NEAR_BLACK && residual <= 2.0 * BORDER_DARK_TOLERANCE) {
-        float outer = abs(border_probe(path, last - 3u) - reference);
-        float inner = abs(border_probe(path, last + 5u) - reference);
+        float outer = abs(border_probe(path, depth - BORDER_STEP_OFFSET) - reference);
+        float inner = abs(border_probe(path, depth + BORDER_STEP_OFFSET) - reference);
         if (outer <= BORDER_DARK_TOLERANCE && residual <= 0.10 * inner) {
             return true;
         }
@@ -646,25 +692,27 @@ bool border_fills_zone(BorderRay path, uint zone, float reference) {
 }
 
 bool border_ray_has_step(BorderRay path, uint depth, float reference) {
-    float outside = border_probe(path, depth - 4u);
+    float outside = border_probe(path, depth - BORDER_STEP_OFFSET);
     // This is also the outer sample of the filtered shoulder above.
     float tolerance = reference <= BORDER_NEAR_BLACK ? BORDER_DARK_TOLERANCE : BORDER_FLAT_TOLERANCE;
     if (abs(outside - reference) > tolerance) {
         return false;
     }
-    float before = border_probe(path, depth - 8u);
-    float inside = border_probe(path, depth + 4u);
+    float before = border_probe(path, depth - BORDER_STEP_STRIDE);
+    float inside = border_probe(path, depth + BORDER_STEP_OFFSET);
     return abs(inside - outside) >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before));
 }
 
 bool border_straight_step(uint side, bool dark) {
     // A sky or wall can be as flat as a matte. Require broad agreement
     // at one depth. A black matte can lose central rays to subtitles.
-    for (uint i = 0u; i < 5u; i++) {
-        uint mask = border_step_masks[5u * side + i];
+    for (uint i = 0u; i < BORDER_STEP_COUNT; i++) {
+        uint mask = border_step_masks[BORDER_STEP_COUNT * side + i];
         int votes = bitCount(mask);
-        ivec2 halves = bitCount(uvec2(mask & 0xffffu, mask >> 16u));
-        if (votes >= 22 || (dark && votes >= 11 && all(greaterThanEqual(halves, ivec2(2))))) {
+        ivec2 halves = bitCount(uvec2(mask & BORDER_HALF_MASK, mask >> BORDER_HALF_RAYS));
+        if (votes >= BORDER_STEP_MIN_VOTES ||
+            (dark && votes >= BORDER_DARK_STEP_MIN_VOTES &&
+             all(greaterThanEqual(halves, ivec2(BORDER_HALF_MIN_VOTES))))) {
             return true;
         }
     }
@@ -681,45 +729,46 @@ uint border_side_margin(uint side) {
 }
 
 void measure_borders(uint tid) {
-    uint side = tid / 64u;
-    uint lane = tid % 64u;
-    uint ray = lane % 32u;
+    uint side = tid / BORDER_LANES_PER_SIDE;
+    uint lane = tid % BORDER_LANES_PER_SIDE;
+    uint ray = lane % BORDER_RAY_COUNT;
     BorderRay path = border_ray(side, ray);
-    if (lane < 32u) {
-        border_outer[side * 32u + ray] = border_probe(path, 2u);
+    if (lane < BORDER_RAY_COUNT) {
+        border_outer[side * BORDER_RAY_COUNT + ray] = border_probe(path, 2u);
     }
     if (lane == 0u) {
         border_outer_mask[side] = 0u;
         border_center_support[side] = 0u;
     }
-    if (tid < 36u) {
+    if (tid < BORDER_SIDE_COUNT * BORDER_ZONE_STRIDE) {
         border_zone_masks[tid] = 0u;
     }
-    if (tid < 20u) {
+    if (tid < BORDER_SIDE_COUNT * BORDER_STEP_COUNT) {
         border_step_masks[tid] = 0u;
     }
     barrier();
     float reference = border_edge_reference(side);
-    if (lane < 32u) {
-        float residual = abs(border_outer[side * 32u + ray] - reference);
+    if (lane < BORDER_RAY_COUNT) {
+        float residual = abs(border_outer[side * BORDER_RAY_COUNT + ray] - reference);
         if (residual <= BORDER_FLAT_TOLERANCE) {
             atomicOr(border_outer_mask[side], 1u << ray);
         }
         // On a windowboxed frame the two corners may belong to the other
         // pair of mattes. A tightly uniform central span still qualifies.
-        if (ray >= 4u && ray < 28u && residual <= JND) {
+        if (ray >= BORDER_CENTER_INSET && ray < BORDER_RAY_COUNT - BORDER_CENTER_INSET &&
+            residual <= JND) {
             atomicAdd(border_center_support[side], 1u);
         }
     }
     barrier();
-    bool possible = border_covered(border_outer_mask[side], 26) ||
-                    border_center_support[side] >= 22u;
+    bool possible = border_covered(border_outer_mask[side], BORDER_OUTER_MIN_VOTES) ||
+                    border_center_support[side] >= BORDER_CENTER_MIN_VOTES;
     // Probe one zone past the midpoint to confirm the innermost boundary.
-    uint stops = side < 2u ? 9u : 5u;
+    uint stops = side < 2u ? BORDER_X_STOPS : BORDER_Y_STOPS;
     if (possible) {
-        for (uint zone = lane / 32u; zone < stops; zone += 2u) {
+        for (uint zone = lane / BORDER_RAY_COUNT; zone < stops; zone += BORDER_RAY_GROUPS) {
             if (border_fills_zone(path, zone, reference)) {
-                atomicOr(border_zone_masks[9u * side + zone], 1u << ray);
+                atomicOr(border_zone_masks[BORDER_ZONE_STRIDE * side + zone], 1u << ray);
             }
         }
     }
@@ -728,12 +777,12 @@ void measure_borders(uint tid) {
         uint count = 0u;
         uint support = stops;
         for (uint zone = 0u; zone < stops; zone++) {
-            uint mask = border_zone_masks[9u * side + zone];
-            if (!border_covered(mask, 20)) {
+            uint mask = border_zone_masks[BORDER_ZONE_STRIDE * side + zone];
+            if (!border_covered(mask, BORDER_ZONE_MIN_VOTES)) {
                 count = zone;
                 // Partial coverage can briefly support an existing matte.
                 // It can never establish a new margin.
-                support = zone + uint(bitCount(mask) >= 12);
+                support = zone + uint(bitCount(mask) >= BORDER_SUPPORT_MIN_VOTES);
                 break;
             }
         }
@@ -745,10 +794,11 @@ void measure_borders(uint tid) {
     if (count != 0u) {
         // Search only the first mixed zone. Enough rays must cross a
         // shared step at the same depth, as on a straight matte boundary.
-        for (uint sample_id = lane / 32u; sample_id < 5u; sample_id += 2u) {
-            uint depth = count * 32u + sample_id * 8u;
+        for (uint sample_id = lane / BORDER_RAY_COUNT;
+             sample_id < BORDER_STEP_COUNT; sample_id += BORDER_RAY_GROUPS) {
+            uint depth = count * MATRIX_ZONE_SIZE + sample_id * BORDER_STEP_STRIDE;
             if (border_ray_has_step(path, depth, reference)) {
-                atomicOr(border_step_masks[5u * side + sample_id], 1u << ray);
+                atomicOr(border_step_masks[BORDER_STEP_COUNT * side + sample_id], 1u << ray);
             }
         }
     }
@@ -769,8 +819,8 @@ struct BorderObservation {
 uvec4 limit_border_margins(uvec4 margin, uvec4 fallback) {
     // Keep at least four columns and three rows. Conflicting votes on
     // one axis must not discard an independently established matte.
-    return uvec4(margin.x + margin.y <= 12u ? margin.xy : fallback.xy,
-                 margin.z + margin.w <= 6u ? margin.zw : fallback.zw);
+    return uvec4(margin.x + margin.y <= REGION_MAX_MARGINS.x ? margin.xy : fallback.xy,
+                 margin.z + margin.w <= REGION_MAX_MARGINS.y ? margin.zw : fallback.zw);
 }
 
 BorderObservation read_border_observation() {
@@ -781,7 +831,7 @@ BorderObservation read_border_observation() {
     return BorderObservation(limit_border_margins(margin, uvec4(0u)), support, reference);
 }
 
-// Store edge insets in complete 32x32 zones. Zero in all four bytes is a full frame.
+// One byte per edge in left, right, top, bottom order. Zero denotes a full frame.
 uint pack_margins(uvec4 margin) {
     return margin.x | (margin.y << 8u) | (margin.z << 16u) | (margin.w << 24u);
 }
@@ -1042,6 +1092,11 @@ void hook() {
 //!COMPUTE 32 32 16 16
 //!DESC metering (collect measurements)
 
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uint MATRIX_ZONE_SIZE = 32u;
+const uvec2 METERING_MAP_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * MATRIX_ZONE_SIZE;
+
 shared uint shistogram[1024];
 shared uint smax_rgb;
 
@@ -1088,10 +1143,15 @@ void clear_workgroup_histogram(uint tid) {
     }
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
@@ -1134,7 +1194,6 @@ void merge_workgroup_histogram(uint tid) {
 
 // Each of the 16x9 zones publishes the trimmed PQ mean and P90 minus P10
 // bin distance of its active samples. The spread is normalized by 63.
-const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_SAMPLE_COUNT = 16u * 16u;
 const uint MATRIX_ZONE_HISTOGRAM_SIZE = 64u;
 
@@ -1155,7 +1214,7 @@ const float MATRIX_ZONE_VALUE_SCALE = 32767.0;
 const float MATRIX_ZONE_TRIM_PERCENTILE = 0.05;
 const float MATRIX_ZONE_LOW_PERCENTILE = 0.10;
 const float MATRIX_ZONE_HIGH_PERCENTILE = 0.90;
-const vec2 MATRIX_METERING_SIZE = vec2(256.0, 144.0);
+const vec2 MATRIX_METERING_SIZE = vec2(METERING_MAP_SIZE) * 0.5;
 
 // Each entry contains (sum_of_15_bit_values << MATRIX_ZONE_COUNT_BITS)
 // | sample_count.
@@ -1487,10 +1546,15 @@ uint pq_to_uint(float value) {
     return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 float matrix_zone_neighbor_difference(uint index, float value, uvec4 bounds) {
@@ -4340,6 +4404,9 @@ uint vectorscope_bin(vec2 chroma) {
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
 
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+
 // The histogram shares the measured crop and includes the displayed gain.
 // The vectorscope samples unexposed source RGB over the complete frame.
 vec4 exposed_metering_pq(vec4 codes) {
@@ -4355,10 +4422,15 @@ vec4 exposed_metering_pq(vec4 codes) {
     return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), vec4(m2));
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
@@ -5403,7 +5475,9 @@ const float PREVIEW_VECTORSCOPE_EXTENT = 256.0;
 const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float PREVIEW_VECTORSCOPE_COLOR_SCALE = 65535.0;
 
-const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uvec2 PREVIEW_MATRIX_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS);
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
 const float PREVIEW_ZONE_WEIGHT_MAX = 4.0;
 
@@ -5480,10 +5554,15 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 offset_px, vec2 cell_size_px)
     return vec4(vec3(gray), alpha);
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 vec4 draw_matrix_metering(vec2 position) {
