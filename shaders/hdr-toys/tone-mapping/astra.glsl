@@ -1471,6 +1471,9 @@ const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
 const vec2 METERING_MATRIX_CENTER_RADII = vec2(1.10, 0.95);
 const float METERING_MATRIX_CENTER_FALLOFF = 2.5;
 const float METERING_MATRIX_BRIGHT_EVIDENCE = 0.75;
+const float METERING_MATRIX_BASE_EMPHASIS = 0.5;
+const float METERING_MATRIX_SPREAD_PENALTY = 0.5;
+const float METERING_MATRIX_COHERENCE_PENALTY = 0.5;
 const float METERING_MATRIX_DIFFERENCE_MIN = 36 * JND;
 const float METERING_MATRIX_DIFFERENCE_MAX = 144 * JND;
 const float METERING_MATRIX_SPREAD_MIN = 48 * JND;
@@ -1649,7 +1652,7 @@ float matrix_subject_evidence(float delta) {
 float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
     // Mixed zones and isolated outliers are less reliable than coherent image
     // regions, but neither can be discarded completely.
-    float spread_reliability = 1.0 - 0.5 * smoothstep(
+    float spread_reliability = 1.0 - METERING_MATRIX_SPREAD_PENALTY * smoothstep(
         METERING_MATRIX_SPREAD_MIN,
         METERING_MATRIX_SPREAD_MAX,
         metered_zone_spread[index]
@@ -1657,7 +1660,7 @@ float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
     float neighbor_difference = matrix_zone_neighbor_difference(
         index, zone_average, bounds
     );
-    float coherence_reliability = 1.0 - 0.5 * smoothstep(
+    float coherence_reliability = 1.0 - METERING_MATRIX_COHERENCE_PENALTY * smoothstep(
         METERING_MATRIX_COHERENCE_MIN,
         METERING_MATRIX_COHERENCE_MAX,
         neighbor_difference
@@ -1680,7 +1683,7 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
     float emphasis = matrix_center_emphasis(zone, bounds);
     float evidence = matrix_subject_evidence(zone_average - reference_average);
     float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE * emphasis *
-                           mix(0.5, 1.0, evidence);
+                           mix(METERING_MATRIX_BASE_EMPHASIS, 1.0, evidence);
     float weight = spatial_weight * matrix_zone_reliability(index, zone_average, bounds);
     return vec2(zone_average * weight, weight);
 }
@@ -1865,6 +1868,11 @@ void hook() { reduce_metering_statistics(); }
 // on the first half of one film.
 const float TAU = 6.283185307179586;
 const uint DSM_CAPACITY = 32u;
+
+// Center and scale the PQ features before rotation. Changes to these units
+// require recalibrating the prior, noise model and missing-matrix offset.
+const float DSM_OBSERVATION_CENTER = 0.5;
+const float DSM_OBSERVATION_SCALE = 10.0;
 const float DSM_SIGMA_SQUARED = 0.0625;
 // Diffusion scale in the rotated observation coordinates; independent of
 // the broad prior variance even though their current values coincide.
@@ -1891,6 +1899,8 @@ const float DSM_CONTAMINATION = 0.02;
 const float DSM_SHOT_SECONDS = 5.0;
 const float DSM_SHORT_SECONDS = 0.15;
 const float DSM_MAX_GAP = 1.0;
+const float DSM_FAST_RESPONSE_MIN = 0.20;
+const float DSM_FAST_RESPONSE_MAX = 0.80;
 const float DSM_CUT_PROBABILITY = 0.95;
 
 shared vec4 dsm_z;
@@ -1998,8 +2008,8 @@ vec4 dsm_observation() {
         metered_histogram_average,
         dsm_percentile_pq(metered_median_i),
         dsm_percentile_pq(metered_diffuse_white_i),
-        matrix_valid ? matrix : 0.5
-    ) - 0.5) * 10.0;
+        matrix_valid ? matrix : DSM_OBSERVATION_CENTER
+    ) - DSM_OBSERVATION_CENTER) * DSM_OBSERVATION_SCALE;
     // Impute a missing matrix average with the histogram average plus a
     // calibrated offset in scaled feature units. The rotation mixes all four
     // inputs, so substituting zero would skew the other axes too.
@@ -2241,7 +2251,9 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
             }
         }
     }
-    float strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
+    float strength = smoothstep(
+        DSM_FAST_RESPONSE_MIN, DSM_FAST_RESPONSE_MAX, clamp(short_mass, 0.0, 1.0)
+    );
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
@@ -2391,8 +2403,12 @@ void hook() {
 // protection moves the display toward the target while reducing its influence
 // on history. A redraw keeps both the displayed and stored samples intact.
 
+const float DEFAULT_PEAK_NITS = 1000.0;
+const float EXPOSURE_MIN_LUMINANCE = 1e-6;
+
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
+const float AUTO_EXPOSURE_MEDIAN_WHITE_CAP = 1.5;
 const float AUTO_EXPOSURE_WHITE_CONSTRAINT = 0.25;
 const float AUTO_EXPOSURE_HEADROOM_RETENTION = 0.5;
 
@@ -2410,6 +2426,7 @@ const float EXPOSURE_FALL_TIME_SCALE = 0.35;
 // IMQ soft threshold in EV. Covariance is dimensionless, normalized so its
 // unweighted continuous-time equilibrium is one; there is no reference fps.
 const float EXPOSURE_WOLF_OUTLIER_EV = 0.5;
+const float EXPOSURE_INITIAL_VARIANCE = 1.0;
 const float EXPOSURE_WOLF_VARIANCE_MIN = 1e-6;
 const float EXPOSURE_WOLF_VARIANCE_MAX = 1e6;
 
@@ -2428,6 +2445,7 @@ const float EXPOSURE_PROTECTION_RELEASE_MIN_SECONDS = 0.0625;
 const float EXPOSURE_PROTECTION_RELEASE_MAX_SECONDS = 0.25;
 const float EXPOSURE_PROTECTION_MAX_PHASE = 1.5;
 const float EXPOSURE_PROTECTION_HOLD_EV = 0.1;
+const float EXPOSURE_PROTECTION_END_EV = 0.05;
 
 // Scene probability selects the faster exposure and curve response scales.
 const float OUTPUT_TEMPORAL_SCENE_TIME_SCALE = 0.125;
@@ -2588,7 +2606,7 @@ Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
     float pq = sanitize_metadata_pq(max_pq_y);
     float cll = sanitize_metadata_nits(max_cll);
     float white = sanitize_metadata_nits(max_luma);
-    Metric peak = Metric(pq_eotf_inv(1000.0), SOURCE_DEFAULT);
+    Metric peak = Metric(pq_eotf_inv(DEFAULT_PEAK_NITS), SOURCE_DEFAULT);
     if (pq > 0.0) {
         peak = Metric(pq, SOURCE_PQ_Y);
     } else if (has_scene_peak) {
@@ -2670,7 +2688,7 @@ float exposure_lightness_to_luminance(float lightness) {
 
 float calculate_content_white_exposure(MeteringAverage average) {
     float median = max(pq_eotf(average.median), 0.0);
-    float diffuse_white = max(pq_eotf(average.diffuse_white), 1e-6);
+    float diffuse_white = max(pq_eotf(average.diffuse_white), EXPOSURE_MIN_LUMINANCE);
 
     // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
     // peak, with all three quantities expressed in neutral J lightness.
@@ -2680,11 +2698,11 @@ float calculate_content_white_exposure(MeteringAverage average) {
     float maximum_lightness = luminance_to_exposure_lightness(pw);
     float white_lightness = min(
         luminance_to_exposure_lightness(diffuse_white),
-        min(1.5 * median_lightness, maximum_lightness)
+        min(AUTO_EXPOSURE_MEDIAN_WHITE_CAP * median_lightness, maximum_lightness)
     );
     float content_white = max(
         exposure_lightness_to_luminance(max(white_lightness, 0.0)),
-        1e-6
+        EXPOSURE_MIN_LUMINANCE
     );
 
     return log2(reference_white / content_white);
@@ -2746,7 +2764,7 @@ float histogram_negative_exposure_limit(
                              average.diffuse_white > 0.0;
     if (AUTO_EXPOSURE_HEADROOM_RETENTION > 0.0 && has_content_white) {
         float highlight_headroom = max(
-            log2(maximum / max(reference_white, 1e-6)),
+            log2(maximum / max(reference_white, EXPOSURE_MIN_LUMINANCE)),
             0.0
         );
         float retained_headroom = clamp(
@@ -2772,11 +2790,11 @@ float calculate_auto_exposure(ResolvedMetering metrics) {
 
     float histogram_average = max(
         pq_eotf(metrics.average.histogram),
-        1e-6
+        EXPOSURE_MIN_LUMINANCE
     );
-    float matrix_average = max(pq_eotf(metrics.average.matrix), 1e-6);
-    float maximum = max(pq_eotf(metrics.range.maximum.value), 1e-6);
-    float minimum = max(pq_eotf(metrics.range.minimum.value), 1e-6);
+    float matrix_average = max(pq_eotf(metrics.average.matrix), EXPOSURE_MIN_LUMINANCE);
+    float maximum = max(pq_eotf(metrics.range.maximum.value), EXPOSURE_MIN_LUMINANCE);
+    float minimum = max(pq_eotf(metrics.range.minimum.value), EXPOSURE_MIN_LUMINANCE);
 
     float histogram_exposure = log2(anchor / histogram_average);
     float matrix_exposure = log2(anchor / matrix_average);
@@ -3078,9 +3096,11 @@ ExposureFilterStep stabilize_auto_exposure(
         return ExposureFilterStep(previous.ev, previous.variance);
     }
     if (policy.action == HISTORY_RESET) {
-        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), 1.0);
+        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), EXPOSURE_INITIAL_VARIANCE);
     }
-    if (policy.action != HISTORY_UPDATE) return ExposureFilterStep(target, 1.0);
+    if (policy.action != HISTORY_UPDATE) {
+        return ExposureFilterStep(target, EXPOSURE_INITIAL_VARIANCE);
+    }
 
     float scale = target > previous.ev ? EXPOSURE_RISE_TIME_SCALE : EXPOSURE_FALL_TIME_SCALE;
     scale = output_temporal_time_scale(scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, response_weight);
@@ -3125,8 +3145,10 @@ float protect_auto_exposure(
     // Release by elapsed time, ending early as the target returns to the
     // filtered level. A new event can renew protection during the fade.
     float remaining = previous.protection_phase - policy.elapsed / exposure_protection_release_seconds();
-    // Keep the original 0.1 EV hold point, fading out below it.
-    float mismatch = 2.0 * abs(error_ev) / EXPOSURE_PROTECTION_HOLD_EV - 1.0;
+    // Limit the remaining phase to one at the hold threshold and zero at
+    // the end threshold. Larger errors can retain the extra hold phase.
+    const float width = EXPOSURE_PROTECTION_HOLD_EV - EXPOSURE_PROTECTION_END_EV;
+    float mismatch = abs(error_ev) / width - EXPOSURE_PROTECTION_END_EV / width;
     return max(trigger, min(remaining, mismatch));
 }
 
@@ -5533,7 +5555,8 @@ const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uvec2 PREVIEW_MATRIX_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS);
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
-const float PREVIEW_ZONE_WEIGHT_MAX = 4.0;
+const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
+const float PREVIEW_ZONE_WEIGHT_MAX = 1.0 + METERING_MATRIX_SPATIAL_SCALE;
 
 // Layout units are output pixels at a short edge of 1080.
 float preview_scale() {
