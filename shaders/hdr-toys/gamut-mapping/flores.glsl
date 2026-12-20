@@ -1,4 +1,6 @@
-// Flores | Linear BT.2020 -> linear BT.709 | D65 | mpv OUTPUT
+// Flores | Default linear BT.2020 -> linear BT.709 | D65 | mpv OUTPUT
+// Select the input and output primaries independently with flores_source
+// and flores_target. Match the transfer functions separately.
 // Standalone gamut mapping. Input and output share RGB white = 1.
 // Use after linearization and tone mapping, before the display transfer function.
 // Negative inputs clamp to zero. Superwhite channels roll off toward white.
@@ -20,8 +22,22 @@
 // Pass 2 blends two bilinear samples and reapplies the knees at the
 // pixel. Interpolation trades some accuracy for lower per-pixel cost.
 
+//!PARAM flores_source
+//!DESC Linear source RGB primaries (0 = bt2020, 1 = bt709, 2 = p3-d65)
+//!TYPE DEFINE
+//!MINIMUM 0
+//!MAXIMUM 2
+0
+
+//!PARAM flores_target
+//!DESC Linear target RGB primaries (0 = bt2020, 1 = bt709, 2 = p3-d65)
+//!TYPE DEFINE
+//!MINIMUM 0
+//!MAXIMUM 2
+1
+
 //!PARAM reference_white
-//!DESC Luminance of linear white in cd/m2 (shared with Astra)
+//!DESC Luminance of D65 white in cd/m2 (shared with Astra)
 //!TYPE float
 //!MINIMUM 1.0
 //!MAXIMUM 1000.0
@@ -35,17 +51,63 @@
 //!COMPUTE 16 8
 //!DESC gamut mapping (flores, lut generation)
 
-// Row vectors. The columns give channel gradients.
-const mat3 SOURCE_TO_TARGET = mat3(
-     1.660491002108, -0.587641138789, -0.072849863320,
-    -0.124550474522,  1.132899897126, -0.008349422604,
-    -0.018150763355, -0.100578898008,  1.118729661363
+// Row vectors. Each column is one output channel's gradient.
+// Each D65 profile was inverted in double precision before rounding.
+struct RGBProfile { mat3 to_xyz; mat3 from_xyz; };
+const RGBProfile PROFILES[3] = RGBProfile[3](
+    // 0 = bt2020
+    RGBProfile(
+        mat3(
+             0.636958048301,  0.144616903586,  0.168880975164,
+             0.262700212011,  0.677998071519,  0.059301716470,
+             0.000000000000,  0.028072693049,  1.060985057711
+        ),
+        mat3(
+             1.716651187971, -0.355670783776, -0.253366281374,
+            -0.666684351832,  1.616481236635,  0.015768545814,
+             0.017639857445, -0.042770613258,  0.942103121235
+        )
+    ),
+    // 1 = bt709
+    RGBProfile(
+        mat3(
+             0.412390799266,  0.357584339384,  0.180480788402,
+             0.212639005872,  0.715168678768,  0.072192315361,
+             0.019330818716,  0.119194779795,  0.950532152250
+        ),
+        mat3(
+             3.240969941905, -1.537383177570, -0.498610760293,
+            -0.969243636281,  1.875967501508,  0.041555057407,
+             0.055630079697, -0.203976958889,  1.056971514243
+        )
+    ),
+    // 2 = p3-d65
+    RGBProfile(
+        mat3(
+             0.486570948648,  0.265667693169,  0.198217285234,
+             0.228974564070,  0.691738521837,  0.079286914094,
+            -0.000000000000,  0.045113381859,  1.043944368901
+        ),
+        mat3(
+             2.493496911941, -0.931383617919, -0.402710784451,
+            -0.829488969562,  1.762664060318,  0.023624685842,
+             0.035845830244, -0.076172389268,  0.956884524008
+        )
+    )
 );
 
-// Linear source RGB -> linear target RGB. Preserve neutrals exactly.
-// Leave excursions intact for the mapper.
+// Relative XYZ has Y = 1 at the shared D65 white. The profile indices
+// are mpv DEFINE parameters, so the compiler can fold the matrix product.
+const mat3 SOURCE_TO_XYZ = PROFILES[flores_source].to_xyz;
+const mat3 TARGET_TO_XYZ = PROFILES[flores_target].to_xyz;
+const mat3 XYZ_TO_TARGET = PROFILES[flores_target].from_xyz;
+
 vec3 convert_rgb(vec3 source) {
-    return source.g + (source - source.ggg) * SOURCE_TO_TARGET;
+    if (flores_source == flores_target)
+        return source;
+    // Transform differences from gray to preserve all neutrals exactly.
+    // Do not clip excursions before gamut mapping.
+    return source.g + (source - source.ggg) * (SOURCE_TO_XYZ * XYZ_TO_TARGET);
 }
 
 // Signed distance beyond a knee of width w. The slope at the join is one.
@@ -53,14 +115,20 @@ vec3 shoulder(vec3 t, vec3 w) {
     return t * w * inversesqrt(max(w * w + t * t, vec3(1e-20)));
 }
 
-const mat3 TARGET_TO_MODEL = mat3(
-     0.358515604390,  0.509182112314,  0.104099482996,
-     0.220448033923,  0.592272879605,  0.159543683074,
-     0.079388342280,  0.230332142661,  0.663198985825
+const mat3 XYZ_TO_XYZP = mat3(
+     1.150000000000,  0.000000000000, -0.150000000000,
+     0.340000000000,  0.660000000000,  0.000000000000,
+     0.000000000000,  0.000000000000,  1.000000000000
+);
+
+const mat3 XYZP_TO_LMS = mat3(
+     0.414789720000,  0.579999000000,  0.014648000000,
+    -0.201510000000,  1.120649000000,  0.053100800000,
+    -0.016600800000,  0.264800000000,  0.668479900000
 );
 
 // Interface between the appearance model and the working space.
-// All derivatives are with respect to linear target RGB.
+// All derivatives are with respect to absolute D65 XYZ (Y in cd/m^2).
 struct Appearance {
     float j;       // lightness / 100
     float m;       // colourfulness
@@ -71,7 +139,9 @@ struct Appearance {
     vec3 hueNormal; // unnormalized local hue-plane normal, finite near neutral
 };
 
-// Safdar et al., ZCAM (2021). TARGET_TO_MODEL is the absolute cone basis.
+// Safdar et al. (2021), section 4. Both the stimulus and the viewing
+// white enter as absolute D65 XYZ. Equations 4 and 5 are linear.
+const mat3 XYZ_TO_LMS = XYZ_TO_XYZP * XYZP_TO_LMS;
 const vec3 AZ = vec3(3.524, -4.066708, 0.542708);
 const vec3 BZ = vec3(0.199076, 1.096799, -1.295875);
 const vec2 ECC = vec2(0.01678927854, -0.99985905013); // cos(h + 89.038°)
@@ -85,6 +155,7 @@ const float IZ_OFFSET = 3.703522621019e-11;
 const float ALPHA_J = 1.215926360123;
 
 struct View {
+    float lms_floor;
     float izw;
     float scale;
 };
@@ -93,7 +164,7 @@ struct View {
 // its error and produces false hue changes. Evaluate its log via atanh:
 // ratio = 1 - z, log(1 - z) = -2 atanh(z / (2 - z)). Here z <= 1-C1.
 vec3 cone_response(vec3 lms, out vec3 slope) {
-    vec3 u = pow(lms * (reference_white * 1e-4), vec3(N));
+    vec3 u = pow(lms * 1e-4, vec3(N));
     vec3 den = 1.0 + C3 * u;
     vec3 z = (1.0 - C1) * (1.0 - u) / den;
     vec3 t = z / (2.0 - z);
@@ -104,13 +175,13 @@ vec3 cone_response(vec3 lms, out vec3 slope) {
     return r;
 }
 
-View make_view() {
+View model_view(vec3 white_xyz) {
     vec3 unused;
-    float izw = cone_response(vec3(1.0) * TARGET_TO_MODEL, unused).g - IZ_OFFSET;
-    float la = 0.2 * reference_white;
+    float izw = cone_response(white_xyz * XYZ_TO_LMS, unused).g - IZ_OFFSET;
+    float la = 0.2 * white_xyz.y;
     float fl = 0.171 * pow(la, 1.0 / 3.0) * (1.0 - exp((-48.0 / 9.0) * la));
     float scale = 100.0 * pow(fl, 0.2) / (pow(0.2, 0.05) * pow(izw, 0.78));
-    return View(izw, scale);
+    return View(1e-11 * white_xyz.y, izw, scale);
 }
 
 float lightness(float response, View view) {
@@ -128,12 +199,12 @@ float eccentricity(vec2 axis) {
 const float RADIUS_POWER = 0.74;
 const float ECC_POWER = 0.068;
 
-Appearance appearance(vec3 rgb, View view) {
+Appearance appearance(vec3 xyz, View view) {
     vec3 slope;
-    vec3 r = cone_response(max(rgb * TARGET_TO_MODEL, vec3(1e-11)), slope);
+    vec3 r = cone_response(max(xyz * XYZ_TO_LMS, vec3(view.lms_floor)), slope);
     float iz = max(r.g - IZ_OFFSET, 1e-13);
     float j = lightness(r.g, view);
-    vec3 dj = (ALPHA_J * j * slope.g / iz) * TARGET_TO_MODEL[1];
+    vec3 dj = (ALPHA_J * j * slope.g / iz) * XYZ_TO_LMS[1];
 
     vec2 ab = opponent(r);
     float radius = max(length(ab), 1e-9);
@@ -143,8 +214,8 @@ Appearance appearance(vec3 rgb, View view) {
     float m = view.scale * pow(radius, RADIUS_POWER) * pow(e, ECC_POWER);
 
     // Differentiate both the opponent radius and the hue-dependent eccentricity.
-    vec3 da = TARGET_TO_MODEL * (AZ * slope);
-    vec3 db = TARGET_TO_MODEL * (BZ * slope);
+    vec3 da = XYZ_TO_LMS * (AZ * slope);
+    vec3 db = XYZ_TO_LMS * (BZ * slope);
     vec3 dr = v.x * da + v.y * db;
     vec3 normal = t.x * da + t.y * db;
     vec3 dh = normal / radius;
@@ -177,18 +248,41 @@ vec3 project(Appearance p, out mat3 grad) {
                      p.dm / (1.0 + 0.0228 * p.m), grad);
 }
 
-// Contract consumed by both mapping algorithms. Only this adapter joins
-// model correlates with the chosen coordinate projection.
-vec3 evaluate(vec3 rgb, View view, out mat3 grad) {
-    return project(appearance(rgb, view), grad);
+// Evaluate absolute D65 XYZ (Y in cd/m^2). Each gradient column is the
+// derivative of one working coordinate with respect to X, Y and Z.
+vec3 evaluate_xyz(vec3 xyz, View view, out mat3 grad) {
+    return project(appearance(xyz, view), grad);
 }
 
-// Monotone radial projections preserve the lightness and hue planes.
-// Use their original normals to retain the falloff near neutral.
+const vec3 D65 = vec3(0.950455927052, 1.000000000000, 1.089057750760);
+
+// RGB adapter. The viewing white is independent of both sets of primaries.
+View make_view() {
+    return model_view(reference_white * D65);
+}
+
+// The desired appearance comes directly from the prepared source.
+// It is independent of the output primaries and any RGB excursions.
+vec3 source_coordinates(vec3 source, View view) {
+    mat3 unused;
+    return evaluate_xyz((source * SOURCE_TO_XYZ) * reference_white, view, unused);
+}
+
+// Pull each XYZ gradient back to the linear target RGB used by the solver.
+// With row vectors, gradient columns transform by left multiplication.
+vec3 evaluate_target(vec3 rgb, View view, out mat3 grad) {
+    mat3 xyz_grad;
+    vec3 xyz = (rgb * TARGET_TO_XYZ) * reference_white;
+    vec3 value = evaluate_xyz(xyz, view, xyz_grad);
+    grad = (TARGET_TO_XYZ * reference_white) * xyz_grad;
+    return value;
+}
+
 void local_axes(vec3 rgb, View view, out vec3 light, out vec3 hue) {
-    Appearance p = appearance(rgb, view);
-    light = normalize(p.dj);
-    hue = p.hueNormal;
+    mat3 basis = TARGET_TO_XYZ * reference_white;
+    Appearance p = appearance(rgb * basis, view);
+    light = normalize(basis * p.dj);
+    hue = basis * p.hueNormal;
 }
 
 const float LOW_BASE = 0.015;
@@ -225,7 +319,7 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 y, int s
     // weight the lightness and hue-tangential residuals. Anchor the RGB
     // proposal to the source to retain separation beyond the first knee.
     for (int i = 0; i < steps; ++i) {
-        vec3 error = target - evaluate(y, view, grad);
+        vec3 error = target - evaluate_target(y, view, grad);
         vec3 hue = tangent.x * grad[1] + tangent.y * grad[2];
         vec3 force = J_WEIGHT * error.x * grad[0] + error.y * grad[1] + error.z * grad[2]
                    + (HUE_WEIGHT - 1.0) * dot(tangent, error.yz) * hue;
@@ -287,8 +381,7 @@ vec3 correction(vec3 source) {
         return vec3(0.0);
 
     View view = make_view();
-    mat3 grad;
-    vec3 target = evaluate(raw, view, grad);
+    vec3 target = source_coordinates(source, view);
     vec3 y = solve(target, view, raw, low, high, first, ITERATIONS);
     return undo_fit(y, low, high) - raw;
 }
@@ -330,17 +423,63 @@ void hook() {
 //!BIND FLORES_LUT
 //!DESC gamut mapping (flores)
 
-// Row vectors. The columns give channel gradients.
-const mat3 SOURCE_TO_TARGET = mat3(
-     1.660491002108, -0.587641138789, -0.072849863320,
-    -0.124550474522,  1.132899897126, -0.008349422604,
-    -0.018150763355, -0.100578898008,  1.118729661363
+// Row vectors. Each column is one output channel's gradient.
+// Each D65 profile was inverted in double precision before rounding.
+struct RGBProfile { mat3 to_xyz; mat3 from_xyz; };
+const RGBProfile PROFILES[3] = RGBProfile[3](
+    // 0 = bt2020
+    RGBProfile(
+        mat3(
+             0.636958048301,  0.144616903586,  0.168880975164,
+             0.262700212011,  0.677998071519,  0.059301716470,
+             0.000000000000,  0.028072693049,  1.060985057711
+        ),
+        mat3(
+             1.716651187971, -0.355670783776, -0.253366281374,
+            -0.666684351832,  1.616481236635,  0.015768545814,
+             0.017639857445, -0.042770613258,  0.942103121235
+        )
+    ),
+    // 1 = bt709
+    RGBProfile(
+        mat3(
+             0.412390799266,  0.357584339384,  0.180480788402,
+             0.212639005872,  0.715168678768,  0.072192315361,
+             0.019330818716,  0.119194779795,  0.950532152250
+        ),
+        mat3(
+             3.240969941905, -1.537383177570, -0.498610760293,
+            -0.969243636281,  1.875967501508,  0.041555057407,
+             0.055630079697, -0.203976958889,  1.056971514243
+        )
+    ),
+    // 2 = p3-d65
+    RGBProfile(
+        mat3(
+             0.486570948648,  0.265667693169,  0.198217285234,
+             0.228974564070,  0.691738521837,  0.079286914094,
+            -0.000000000000,  0.045113381859,  1.043944368901
+        ),
+        mat3(
+             2.493496911941, -0.931383617919, -0.402710784451,
+            -0.829488969562,  1.762664060318,  0.023624685842,
+             0.035845830244, -0.076172389268,  0.956884524008
+        )
+    )
 );
 
-// Linear source RGB -> linear target RGB. Preserve neutrals exactly.
-// Leave excursions intact for the mapper.
+// Relative XYZ has Y = 1 at the shared D65 white. The profile indices
+// are mpv DEFINE parameters, so the compiler can fold the matrix product.
+const mat3 SOURCE_TO_XYZ = PROFILES[flores_source].to_xyz;
+const mat3 TARGET_TO_XYZ = PROFILES[flores_target].to_xyz;
+const mat3 XYZ_TO_TARGET = PROFILES[flores_target].from_xyz;
+
 vec3 convert_rgb(vec3 source) {
-    return source.g + (source - source.ggg) * SOURCE_TO_TARGET;
+    if (flores_source == flores_target)
+        return source;
+    // Transform differences from gray to preserve all neutrals exactly.
+    // Do not clip excursions before gamut mapping.
+    return source.g + (source - source.ggg) * (SOURCE_TO_XYZ * XYZ_TO_TARGET);
 }
 
 // Signed distance beyond a knee of width w. The slope at the join is one.
