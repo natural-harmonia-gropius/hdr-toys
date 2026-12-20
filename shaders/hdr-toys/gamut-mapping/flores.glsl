@@ -16,11 +16,13 @@
 // reduce perceptual error with extra weight on lightness and hue.
 // Highly saturated colours, especially reds, may lose some chroma.
 //
-// Requires compute shaders and a floating-point intermediate texture.
-// Pass 1 solves all six updates on a shaped 64^3 RGB grid at the current
-// reference white. Its LUT stores corrections before the RGB knees.
-// Pass 2 blends two bilinear samples and reapplies the knees at the
-// pixel. Interpolation trades some accuracy for lower per-pixel cost.
+// Requires compute shaders, storage buffers and a floating-point LUT.
+// Pass 1 derives both RGB transforms from the xy table and writes the
+// shared buffer. Pass 2 solves all six updates on a shaped 64^3 grid
+// and stores corrections before the RGB knees in the LUT.
+// Pass 3 reads the two RGB vectors once per 16x8 workgroup. Each pixel
+// blends two bilinear samples and reapplies its own RGB knees.
+// Interpolation trades some accuracy for lower per-pixel cost.
 
 //!PARAM flores_source
 //!DESC Linear source RGB primaries (0 = bt2020, 1 = bt709, 2 = p3-d65)
@@ -43,7 +45,67 @@
 //!MAXIMUM 1000.0
 203.0
 
+//!BUFFER FLORES_TRANSFORM
+//!VAR vec4 flores_red
+//!VAR vec4 flores_blue
+//!VAR mat3 flores_source_xyz
+//!VAR mat3 flores_target_xyz
+//!VAR vec3 flores_white_xyz
+//!STORAGE
+
 //!HOOK OUTPUT
+//!BIND FLORES_TRANSFORM
+//!SAVE FLORES_SETUP
+//!WIDTH 1
+//!HEIGHT 1
+//!COMPUTE 1 1
+//!DESC gamut mapping (flores, matrix generation)
+
+const vec3 D65 = vec3(0.950455927052, 1.000000000000, 1.089057750760);
+struct Primaries { vec2 r; vec2 g; vec2 b; };
+const Primaries PROFILES[3] = Primaries[3](
+    // 0 = bt2020
+    Primaries(vec2(0.708, 0.292), vec2(0.17, 0.797), vec2(0.131, 0.046)),
+    // 1 = bt709
+    Primaries(vec2(0.64, 0.33), vec2(0.3, 0.6), vec2(0.15, 0.06)),
+    // 2 = p3-d65
+    Primaries(vec2(0.68, 0.32), vec2(0.265, 0.69), vec2(0.15, 0.06))
+);
+
+// Each primary is a direction in XYZ. Solve the three scale factors
+// together so that equal RGB maps to D65 with relative Y = 1.
+// Use column vectors here to keep the primary chromaticities visible.
+vec3 primary_xyz(vec2 xy) {
+    return vec3(xy, 1.0 - (xy.x + xy.y));
+}
+
+mat3 rgb_to_xyz(Primaries p) {
+    mat3 axes = mat3(primary_xyz(p.r), primary_xyz(p.g), primary_xyz(p.b));
+    vec3 scale = inverse(axes) * D65;
+    return mat3(axes[0] * scale.x, axes[1] * scale.y, axes[2] * scale.z);
+}
+
+void prepare_transform() {
+    mat3 src = rgb_to_xyz(PROFILES[flores_source]);
+    mat3 dst = rgb_to_xyz(PROFILES[flores_target]);
+
+    // The solver uses row vectors and absolute XYZ with Y in cd/m^2.
+    // Build the viewing white independently of either RGB profile.
+    flores_white_xyz = reference_white * D65;
+    flores_source_xyz = reference_white * transpose(src);
+    flores_target_xyz = reference_white * transpose(dst);
+
+    // A shared white fixes the green column as one minus red and blue.
+    // The pixel pass needs only these two aligned vectors.
+    mat3 m = inverse(dst) * src;
+    flores_red = vec4(m[0], 0.0);
+    flores_blue = vec4(m[2], 0.0);
+}
+
+void hook() { prepare_transform(); }
+
+//!HOOK OUTPUT
+//!BIND FLORES_TRANSFORM
 //!SAVE FLORES_LUT
 //!WIDTH 512
 //!HEIGHT 512
@@ -51,63 +113,13 @@
 //!COMPUTE 16 8
 //!DESC gamut mapping (flores, lut generation)
 
-// Row vectors. Each column is one output channel's gradient.
-// Each D65 profile was inverted in double precision before rounding.
-struct RGBProfile { mat3 to_xyz; mat3 from_xyz; };
-const RGBProfile PROFILES[3] = RGBProfile[3](
-    // 0 = bt2020
-    RGBProfile(
-        mat3(
-             0.636958048301,  0.144616903586,  0.168880975164,
-             0.262700212011,  0.677998071519,  0.059301716470,
-             0.000000000000,  0.028072693049,  1.060985057711
-        ),
-        mat3(
-             1.716651187971, -0.355670783776, -0.253366281374,
-            -0.666684351832,  1.616481236635,  0.015768545814,
-             0.017639857445, -0.042770613258,  0.942103121235
-        )
-    ),
-    // 1 = bt709
-    RGBProfile(
-        mat3(
-             0.412390799266,  0.357584339384,  0.180480788402,
-             0.212639005872,  0.715168678768,  0.072192315361,
-             0.019330818716,  0.119194779795,  0.950532152250
-        ),
-        mat3(
-             3.240969941905, -1.537383177570, -0.498610760293,
-            -0.969243636281,  1.875967501508,  0.041555057407,
-             0.055630079697, -0.203976958889,  1.056971514243
-        )
-    ),
-    // 2 = p3-d65
-    RGBProfile(
-        mat3(
-             0.486570948648,  0.265667693169,  0.198217285234,
-             0.228974564070,  0.691738521837,  0.079286914094,
-            -0.000000000000,  0.045113381859,  1.043944368901
-        ),
-        mat3(
-             2.493496911941, -0.931383617919, -0.402710784451,
-            -0.829488969562,  1.762664060318,  0.023624685842,
-             0.035845830244, -0.076172389268,  0.956884524008
-        )
-    )
-);
-
-// Relative XYZ has Y = 1 at the shared D65 white. The profile indices
-// are mpv DEFINE parameters, so the compiler can fold the matrix product.
-const mat3 SOURCE_TO_XYZ = PROFILES[flores_source].to_xyz;
-const mat3 TARGET_TO_XYZ = PROFILES[flores_target].to_xyz;
-const mat3 XYZ_TO_TARGET = PROFILES[flores_target].from_xyz;
-
-vec3 convert_rgb(vec3 source) {
+// Apply the transform to differences from gray to keep neutrals exact.
+// Preserve excursions for the gamut mapper.
+vec3 convert_rgb(vec3 source, vec3 red, vec3 blue) {
     if (flores_source == flores_target)
         return source;
-    // Transform differences from gray to preserve all neutrals exactly.
-    // Do not clip excursions before gamut mapping.
-    return source.g + (source - source.ggg) * (SOURCE_TO_XYZ * XYZ_TO_TARGET);
+    vec2 d = source.rb - source.g;
+    return source.g + (d.x * red + d.y * blue);
 }
 
 // Signed distance beyond a knee of width w. The slope at the join is one.
@@ -254,32 +266,30 @@ vec3 evaluate_xyz(vec3 xyz, View view, out mat3 grad) {
     return project(appearance(xyz, view), grad);
 }
 
-const vec3 D65 = vec3(0.950455927052, 1.000000000000, 1.089057750760);
-
 // RGB adapter. The viewing white is independent of both sets of primaries.
 View make_view() {
-    return model_view(reference_white * D65);
+    return model_view(flores_white_xyz);
 }
 
 // The desired appearance comes directly from the prepared source.
 // It is independent of the output primaries and any RGB excursions.
 vec3 source_coordinates(vec3 source, View view) {
     mat3 unused;
-    return evaluate_xyz((source * SOURCE_TO_XYZ) * reference_white, view, unused);
+    return evaluate_xyz(source * flores_source_xyz, view, unused);
 }
 
 // Pull each XYZ gradient back to the linear target RGB used by the solver.
 // With row vectors, gradient columns transform by left multiplication.
 vec3 evaluate_target(vec3 rgb, View view, out mat3 grad) {
     mat3 xyz_grad;
-    vec3 xyz = (rgb * TARGET_TO_XYZ) * reference_white;
+    vec3 xyz = rgb * flores_target_xyz;
     vec3 value = evaluate_xyz(xyz, view, xyz_grad);
-    grad = (TARGET_TO_XYZ * reference_white) * xyz_grad;
+    grad = flores_target_xyz * xyz_grad;
     return value;
 }
 
 void local_axes(vec3 rgb, View view, out vec3 light, out vec3 hue) {
-    mat3 basis = TARGET_TO_XYZ * reference_white;
+    mat3 basis = flores_target_xyz;
     Appearance p = appearance(rgb * basis, view);
     light = normalize(basis * p.dj);
     hue = basis * p.hueNormal;
@@ -372,7 +382,7 @@ vec3 undo_fit(vec3 y, vec3 low, float high) {
 // At a sampled node, fitting raw + correction recovers the six-step
 // solution. Keep the protected interval and white-tip fade per pixel.
 vec3 correction(vec3 source) {
-    vec3 raw = convert_rgb(source);
+    vec3 raw = convert_rgb(source, flores_red.rgb, flores_blue.rgb);
     float room = length(max(1.0 - source, 0.0));
     vec3 low;
     float high;
@@ -420,66 +430,18 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND HOOKED
+//!BIND FLORES_TRANSFORM
 //!BIND FLORES_LUT
+//!COMPUTE 16 8
 //!DESC gamut mapping (flores)
 
-// Row vectors. Each column is one output channel's gradient.
-// Each D65 profile was inverted in double precision before rounding.
-struct RGBProfile { mat3 to_xyz; mat3 from_xyz; };
-const RGBProfile PROFILES[3] = RGBProfile[3](
-    // 0 = bt2020
-    RGBProfile(
-        mat3(
-             0.636958048301,  0.144616903586,  0.168880975164,
-             0.262700212011,  0.677998071519,  0.059301716470,
-             0.000000000000,  0.028072693049,  1.060985057711
-        ),
-        mat3(
-             1.716651187971, -0.355670783776, -0.253366281374,
-            -0.666684351832,  1.616481236635,  0.015768545814,
-             0.017639857445, -0.042770613258,  0.942103121235
-        )
-    ),
-    // 1 = bt709
-    RGBProfile(
-        mat3(
-             0.412390799266,  0.357584339384,  0.180480788402,
-             0.212639005872,  0.715168678768,  0.072192315361,
-             0.019330818716,  0.119194779795,  0.950532152250
-        ),
-        mat3(
-             3.240969941905, -1.537383177570, -0.498610760293,
-            -0.969243636281,  1.875967501508,  0.041555057407,
-             0.055630079697, -0.203976958889,  1.056971514243
-        )
-    ),
-    // 2 = p3-d65
-    RGBProfile(
-        mat3(
-             0.486570948648,  0.265667693169,  0.198217285234,
-             0.228974564070,  0.691738521837,  0.079286914094,
-            -0.000000000000,  0.045113381859,  1.043944368901
-        ),
-        mat3(
-             2.493496911941, -0.931383617919, -0.402710784451,
-            -0.829488969562,  1.762664060318,  0.023624685842,
-             0.035845830244, -0.076172389268,  0.956884524008
-        )
-    )
-);
-
-// Relative XYZ has Y = 1 at the shared D65 white. The profile indices
-// are mpv DEFINE parameters, so the compiler can fold the matrix product.
-const mat3 SOURCE_TO_XYZ = PROFILES[flores_source].to_xyz;
-const mat3 TARGET_TO_XYZ = PROFILES[flores_target].to_xyz;
-const mat3 XYZ_TO_TARGET = PROFILES[flores_target].from_xyz;
-
-vec3 convert_rgb(vec3 source) {
+// Apply the transform to differences from gray to keep neutrals exact.
+// Preserve excursions for the gamut mapper.
+vec3 convert_rgb(vec3 source, vec3 red, vec3 blue) {
     if (flores_source == flores_target)
         return source;
-    // Transform differences from gray to preserve all neutrals exactly.
-    // Do not clip excursions before gamut mapping.
-    return source.g + (source - source.ggg) * (SOURCE_TO_XYZ * XYZ_TO_TARGET);
+    vec2 d = source.rb - source.g;
+    return source.g + (d.x * red + d.y * blue);
 }
 
 // Signed distance beyond a knee of width w. The slope at the join is one.
@@ -609,11 +571,26 @@ vec3 map_gamut(vec3 source, vec3 raw, float room) {
 
 // The mapping policy owns superwhite handling and knees in source RGB.
 // Keep the unbounded target alongside the prepared source for the mapper.
-vec4 hook() {
-    vec4 pixel = HOOKED_tex(HOOKED_pos);
+vec4 map_pixel(vec4 pixel, vec3 red, vec3 blue) {
     float room;
     vec3 source = prepare_source(max(pixel.rgb, 0.0), room);
-    vec3 raw = convert_rgb(source);
+    vec3 raw = convert_rgb(source, red, blue);
     pixel.rgb = clamp(map_gamut(source, raw, room), 0.0, 1.0);
     return pixel;
+}
+
+// Fetch the shared transform once per group. Even the lanes outside a
+// partial edge tile must reach the barrier before any lane uses the data.
+shared vec3 red_axis, blue_axis;
+
+void hook() {
+    if (gl_LocalInvocationIndex == 0u) {
+        red_axis = flores_red.rgb;
+        blue_axis = flores_blue.rgb;
+    }
+    barrier();
+
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(pos, imageSize(out_image))))
+        imageStore(out_image, pos, map_pixel(HOOKED_tex(HOOKED_pos), red_axis, blue_axis));
 }
