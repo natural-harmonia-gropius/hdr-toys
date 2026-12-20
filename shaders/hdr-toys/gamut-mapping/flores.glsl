@@ -33,7 +33,7 @@
 //!HEIGHT 512
 //!COMPONENTS 4
 //!COMPUTE 16 8
-//!DESC gamut mapping (flores, workspace LUT)
+//!DESC gamut mapping (flores, lut generation)
 
 // Row vectors. The columns give channel gradients.
 const mat3 SOURCE_TO_TARGET = mat3(
