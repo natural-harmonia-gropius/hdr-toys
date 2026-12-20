@@ -2,12 +2,15 @@
 // Select the input and output profiles independently with flores_source
 // and flores_target. Match the transfer functions separately.
 // P3-DCI uses cinema white (0.314, 0.351). No gamma decoding is applied.
-// Both linear RGB spaces have unit white at the same reference luminance.
-// Two-step CAT16 via equal energy, Li et al. (2017), Eq. 23,
-// doi:10.1002/col.22131. Both legs use the same adaptation degree.
-// Negative flores_adaptation selects automatic D (average surround,
-// L_A = 0.2 * reference_white). Set 0 to disable or 1 for full adaptation.
-// A partial match between different whites can tint neutral inputs.
+// Two-step CAT16 via equal energy E, Smet & Ma (2020), Eq. 10,
+// doi:10.1002/col.22457. Keep reference_white fixed across conversions.
+// It sets the luminance of E and the common D65 viewing white.
+// Source and target white specify cd/m^2 at linear RGB = 1. Leave both
+// at 0 after Astra to inherit reference_white. These are not HDR peaks.
+// Endpoint D overrides flores_adaptation. Negative values inherit,
+// then select automatic D with L_A = 0.2 times each endpoint white.
+// Set D = 0 on both sides to preserve absolute XYZ before gamut fitting
+// or D = 1 to match whites. Different conditions can tint neutral inputs.
 // Use after linearization and tone mapping, before the display transfer function.
 // Negative inputs clamp to zero. Superwhite channels roll off toward white.
 // Output RGB is bounded to [0, 1]. Alpha passes through unchanged.
@@ -51,6 +54,48 @@
 //!MAXIMUM 1.0
 -1.0
 
+//!PARAM flores_source_white
+//!DESC Source white luminance in cd/m2 (0 inherits reference_white)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 10000.0
+0.0
+
+//!PARAM flores_source_adaptation
+//!DESC Source CAT16 D (-1 inherits flores_adaptation)
+//!TYPE float
+//!MINIMUM -1.0
+//!MAXIMUM 1.0
+-1.0
+
+//!PARAM flores_source_surround
+//!DESC Source automatic CAT16 surround F (0.8 dark, 0.9 dim, 1 average)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
+//!PARAM flores_target_white
+//!DESC Target white luminance in cd/m2 (0 inherits reference_white)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 10000.0
+0.0
+
+//!PARAM flores_target_adaptation
+//!DESC Target CAT16 D (-1 inherits flores_adaptation)
+//!TYPE float
+//!MINIMUM -1.0
+//!MAXIMUM 1.0
+-1.0
+
+//!PARAM flores_target_surround
+//!DESC Target automatic CAT16 surround F (0.8 dark, 0.9 dim, 1 average)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
 //!PARAM reference_white
 //!DESC Luminance of reference white in cd/m2 (shared with Astra)
 //!TYPE float
@@ -63,6 +108,7 @@
 //!VAR mat3 flores_source_xyz
 //!VAR mat3 flores_target_xyz
 //!VAR vec3 flores_white_xyz
+//!VAR float flores_input_scale
 //!STORAGE
 
 //!HOOK OUTPUT
@@ -93,36 +139,55 @@ const mat3 M16 = mat3(
     -0.051461000000,  0.045854000000,  0.953127000000
 );
 
-// Li et al. (2017), Appendix A, Step 0. Use the same average surround
-// (F = 1) and adapting luminance as the Flores viewing conditions.
-float adaptation_degree() {
-    float la = 0.2 * reference_white;
-    return flores_adaptation < 0.0
-        ? 1.0 - exp(-(la + 42.0) / 92.0) / 3.6
-        : flores_adaptation;
+// Li et al. (2017), Appendix A, Step 0. Each endpoint estimates its
+// adapting luminance from its own reference white. A manual degree
+// overrides the shared setting, which defaults to automatic adaptation.
+float adaptation_degree(float luminance, float surround, float setting) {
+    float la = 0.2 * luminance;
+    return setting < 0.0
+        ? surround * (1.0 - exp(-(la + 42.0) / 92.0) / 3.6)
+        : setting;
 }
 
-// Eq. 21 to equal energy E. All whites have Y = 1 and M16 * E = E.
-vec3 gains_to_e(vec3 white, float d) {
-    return (1.0 - d) + d / (M16 * white);
+// Smet & Ma (2020), Eq. 10. For a unit-Y white W, rho = Yw / Y_E,
+// the gain applied to relative RGB in M16 coordinates is
+//     (1-D)*rho + D/(M16*W) = scale * (1-weight + weight/(M16*W)).
+// Factor out the achromatic scale so the knees and LUT use target
+// headroom even when the two reference luminances differ.
+struct Adaptation {
+    float scale;
+    float weight;
+};
+
+Adaptation adaptation(float white, float surround, float setting) {
+    float y = white > 0.0 ? white : reference_white;
+    float d = adaptation_degree(y, surround, setting < 0.0 ? flores_adaptation : setting);
+    if (y == reference_white || d == 1.0)
+        return Adaptation(1.0, d);
+    float scale = (1.0 - d) * (y / reference_white) + d;
+    return Adaptation(scale, d / scale);
 }
 
-// Eq. 23. Divide by the destination gains to invert its leg, even when
-// adaptation is incomplete. Inputs and outputs here are column vectors.
-mat3 cat16(vec3 src, vec3 dst, float d) {
-    if (d == 0.0 || all(equal(src, dst)))
+vec3 gains_to_e(vec3 white, float weight) {
+    return (1.0 - weight) + weight / (M16 * white);
+}
+
+// Express the ratio of the two normalized gains as a change from
+// identity, retaining precision for close whites and similar weights.
+mat3 cat16(vec3 src, vec3 dst, float a, float b) {
+    if (a == b && (a == 0.0 || all(equal(src, dst))))
         return mat3(1.0);
-    // Form the change from identity for close whites or small degrees.
-    vec3 k = d * (1.0 / (M16 * src) - 1.0 / (M16 * dst)) / gains_to_e(dst, d);
+    vec3 inv_dst = 1.0 / (M16 * dst);
+    vec3 delta = a * (1.0 / (M16 * src) - inv_dst) + (a - b) * (inv_dst - 1.0);
+    vec3 k = delta / gains_to_e(dst, b);
     return mat3(1.0) + inverse(M16) * mat3(k * M16[0], k * M16[1], k * M16[2]);
 }
 
-// Adapted white differences in a common XYZ frame. In cone coordinates
-// the two additive d terms cancel, leaving (1-d) times the native offset.
-// This avoids summing rounded RGB columns near complete adaptation.
-vec3 adapted_white_delta(vec3 delta, vec3 white, float d) {
-    vec3 offset = (1.0 - d) * (M16 * delta);
-    return inverse(M16) * (offset / gains_to_e(white, d));
+// Difference of the two adapted unit whites in the common XYZ frame.
+// Evaluate the small difference directly to preserve the neutral axis.
+vec3 adapted_white_delta(vec3 src, vec3 dst, float a, float b, vec3 work_gain) {
+    vec3 offset = (1.0 - a) * (M16 * (src - dst)) + (a - b) * (1.0 - M16 * dst);
+    return inverse(M16) * (offset / work_gain);
 }
 
 // Each primary is a direction in XYZ. Solve the three scale factors
@@ -138,30 +203,42 @@ mat3 rgb_to_xyz(RGBProfile p) {
     return mat3(axes[0] * scale.x, axes[1] * scale.y, axes[2] * scale.z);
 }
 
-// Express each profile independently in the D65 frame used by ZCAM.
-// The common D65 leg cancels in inverse(dst) * src.
-mat3 workspace_matrix(RGBProfile p, float d) {
-    return cat16(p.white, D65, d) * rgb_to_xyz(p);
+// Both endpoints use the same D65 viewing frame for ZCAM. Its inverse
+// leg cancels when composing the linear RGB conversion.
+mat3 workspace_matrix(RGBProfile p, float weight, float work_d) {
+    return cat16(p.white, D65, weight, work_d) * rgb_to_xyz(p);
 }
 
 void prepare_transform() {
     RGBProfile input_profile = PROFILES[flores_source];
     RGBProfile output_profile = PROFILES[flores_target];
-    float d = adaptation_degree();
-    mat3 src = workspace_matrix(input_profile, d);
-    mat3 dst = workspace_matrix(output_profile, d);
+    Adaptation a = adaptation(flores_source_white, flores_source_surround, flores_source_adaptation);
+    Adaptation b = adaptation(flores_target_white, flores_target_surround, flores_target_adaptation);
+    float work_d = adaptation_degree(reference_white, 1.0, flores_adaptation);
+    mat3 src = workspace_matrix(input_profile, a.weight, work_d);
+    mat3 dst = workspace_matrix(output_profile, b.weight, work_d);
 
-    // The solver uses row vectors and absolute XYZ with Y in cd/m^2.
+    // The mapping domain is source RGB multiplied by a.scale / b.scale.
+    // Both matrices therefore carry the remaining b.scale. The solver
+    // uses row vectors and absolute XYZ with Y in cd/m^2.
+    flores_input_scale = a.scale / b.scale;
+    float luminance = reference_white * b.scale;
     flores_white_xyz = reference_white * D65;
-    flores_source_xyz = reference_white * transpose(src);
-    flores_target_xyz = reference_white * transpose(dst);
+    flores_source_xyz = luminance * transpose(src);
+    flores_target_xyz = luminance * transpose(dst);
 
-    // Store the transform in the basis (R-G, B-G, G). With different
-    // whites and partial adaptation the gray axis is generally tinted.
+    // Store the normalized transform in the basis (R-G, B-G, G).
     mat3 from_xyz = inverse(dst);
-    mat3 m = from_xyz * src;
-    vec3 delta = input_profile.white - output_profile.white;
-    vec3 gray = 1.0 + from_xyz * adapted_white_delta(delta, D65, d);
+    // Identical adaptation cancels. Use the native matrices directly
+    // to retain the original constant-folded D65 conversion exactly.
+    mat3 m;
+    if (a.weight == b.weight && all(equal(input_profile.white, output_profile.white)))
+        m = inverse(rgb_to_xyz(output_profile)) * rgb_to_xyz(input_profile);
+    else
+        m = from_xyz * src;
+    vec3 delta = adapted_white_delta(input_profile.white, output_profile.white,
+                                     a.weight, b.weight, gains_to_e(D65, work_d));
+    vec3 gray = 1.0 + from_xyz * delta;
     flores_rgb_axes = mat3(m[0], m[2], gray);
 }
 
@@ -177,9 +254,9 @@ void hook() { prepare_transform(); }
 //!DESC gamut mapping (flores, lut generation)
 
 // Apply the two differences and the actual image of unit gray.
-// Equal whites or full adaptation preserve all neutral values exactly.
+// Even identical profiles can have different viewing conditions.
 vec3 convert_rgb(vec3 source, mat3 axes) {
-    if (flores_source == flores_target)
+    if (flores_source == flores_target && all(equal(axes[2], vec3(1.0))))
         return source;
     vec2 d = source.rb - source.g;
     return source.g * axes[2] + (d.x * axes[0] + d.y * axes[1]);
@@ -407,14 +484,15 @@ vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
     return fit(raw, low, high);
 }
 
-vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 y, int steps) {
+vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, vec3 gray) {
+    vec3 y = first;
     mat3 grad;
     vec2 tangent = vec2(-target.z, target.y) / max(length(target.yz), 1e-9);
 
     // Damped diagonal Gauss-Newton. In addition to squared distance,
     // weight the lightness and hue-tangential residuals. Anchor the RGB
     // proposal to the source to retain separation beyond the first knee.
-    for (int i = 0; i < steps; ++i) {
+    for (int i = 0; i < ITERATIONS; ++i) {
         vec3 error = target - evaluate_target(y, view, grad);
         vec3 hue = tangent.x * grad[1] + tangent.y * grad[2];
         vec3 force = J_WEIGHT * error.x * grad[0] + error.y * grad[1] + error.z * grad[2]
@@ -425,7 +503,23 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 y, int s
         vec3 proposal = y + (force + anchor * (raw - y)) / (diag + anchor);
         y = mix(y, fit(proposal, low, high), RELAXATION);
     }
-    return y;
+
+    // Keep the solver independent of the gray-axis correction. When the
+    // adapted whites coincide there is no extra appearance evaluation.
+    if (all(equal(gray, vec3(1.0))))
+        return y;
+
+    // The first fit can cross the neutral axis. Reduce the correction
+    // when its chromatic error dominates either radius. Limit the penalty
+    // by the gray shift so it vanishes for matched viewing conditions.
+    vec2 actual = evaluate_target(first, view, grad).yz;
+    vec2 error = target.yz - actual;
+    vec3 shift = gray - 1.0;
+    float limit = dot(shift, shift) * target.x * target.x;
+    float penalty = min(limit, 2.0 * dot(error, error));
+    float r2 = min(dot(actual, actual), dot(target.yz, target.yz));
+    float weight = r2 / max(r2 + penalty, 1e-20);
+    return mix(first, y, weight);
 }
 
 const int GRID = 64;
@@ -478,7 +572,7 @@ vec3 correction(vec3 source) {
 
     View view = make_view();
     vec3 target = source_coordinates(source, view);
-    vec3 y = solve(target, view, raw, low, high, first, ITERATIONS);
+    vec3 y = solve(target, view, raw, low, high, first, flores_rgb_axes[2]);
     return undo_fit(y, low, high) - raw;
 }
 
@@ -522,9 +616,9 @@ void hook() {
 //!DESC gamut mapping (flores)
 
 // Apply the two differences and the actual image of unit gray.
-// Equal whites or full adaptation preserve all neutral values exactly.
+// Even identical profiles can have different viewing conditions.
 vec3 convert_rgb(vec3 source, mat3 axes) {
-    if (flores_source == flores_target)
+    if (flores_source == flores_target && all(equal(axes[2], vec3(1.0))))
         return source;
     vec2 d = source.rb - source.g;
     return source.g * axes[2] + (d.x * axes[0] + d.y * axes[1]);
@@ -685,9 +779,11 @@ vec3 map_gamut(vec3 source, vec3 raw, float room, vec3 gray) {
 
 // The mapping policy owns superwhite handling and knees in source RGB.
 // Keep the unbounded target alongside the prepared source for the mapper.
-vec4 map_pixel(vec4 pixel, mat3 axes) {
+vec4 map_pixel(vec4 pixel, mat3 axes, float input_scale) {
     float room;
-    vec3 source = prepare_source(max(pixel.rgb, 0.0), room);
+    // Convert exposure before rolling off superwhites. A value above
+    // source white can still be inside the target display range.
+    vec3 source = prepare_source(max(pixel.rgb, 0.0) * input_scale, room);
     vec3 raw = convert_rgb(source, axes);
     pixel.rgb = clamp(map_gamut(source, raw, room, axes[2]), 0.0, 1.0);
     return pixel;
@@ -696,13 +792,16 @@ vec4 map_pixel(vec4 pixel, mat3 axes) {
 // Fetch the shared transform once per group. Even the lanes outside a
 // partial edge tile must reach the barrier before any lane uses the data.
 shared mat3 rgb_axes;
+shared float input_scale;
 
 void hook() {
-    if (gl_LocalInvocationIndex == 0u)
+    if (gl_LocalInvocationIndex == 0u) {
         rgb_axes = flores_rgb_axes;
+        input_scale = flores_input_scale;
+    }
     barrier();
 
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
     if (all(lessThan(pos, imageSize(out_image))))
-        imageStore(out_image, pos, map_pixel(HOOKED_tex(HOOKED_pos), rgb_axes));
+        imageStore(out_image, pos, map_pixel(HOOKED_tex(HOOKED_pos), rgb_axes, input_scale));
 }
