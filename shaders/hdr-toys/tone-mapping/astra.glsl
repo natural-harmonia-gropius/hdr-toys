@@ -1,4 +1,6 @@
 // Astra, a tone mapping operator designed to preserve the creator's intent
+// Output is nonnegative linear BT.2020. Preserve superwhite channels for
+// the downstream gamut mapper.
 
 //!PARAM PTS
 //!TYPE float
@@ -2391,7 +2393,8 @@ void hook() {
 // Frame output contract. HOOKED carries linear BT.2020 relative to reference
 // white. Apply exposure_scale once before the forward LUT or detail guide.
 // Curve anchors are neutral J. LUT lightness includes H-K compensation (Jhk).
-// The reverse LUT returns relative RGB for the downstream gamut mapper.
+// The reverse LUT returns relative RGB. Only recover negative channels here.
+// Leave display headroom and target gamut fitting to the downstream mapper.
 
 // Exposure and curve history share OUTPUT_TEMPORAL to make room for
 // PREVIEW_DATA within the existing seven storage buffer bindings.
@@ -3955,8 +3958,8 @@ float evaluate_tone_curve(ToneCurve curve, float x) {
 // packs their shaped ratios as x = u + 65*v, with tone in rows 65..193.
 // Row 194 dispatches 1024 curve samples at tone = index / 1023.
 // The curve lives in the FP32 display buffer, independent of atlas precision.
-// Keep the matching dimensions, offsets and shapers in the chroma boundary,
-// tone mapping, highlight lightness and vectorscope passes in sync.
+// Keep the matching dimensions, offsets and shapers in the tone mapping,
+// highlight lightness and vectorscope passes in sync.
 // Size the OUTPUT_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
@@ -3976,8 +3979,7 @@ const float CHROMA_RATIO_SCALE = 0.25;
 const float CHROMA_X_LIMIT = 2.5;
 const float CHROMA_Y_LIMIT = 3.0;
 
-// The profile sets the chroma scale at each tone. A zero scale collapses
-// the black row to neutral and needs a one-sided boundary estimate.
+// The profile's chroma scale collapses the black row to neutral.
 float chroma_unit(float tone) {
     return max(tone, 0.0);
 }
@@ -4123,190 +4125,6 @@ void generate_lut_atlas_texel(ivec2 atlas_position) {
 
 void hook() {
     generate_lut_atlas_texel(ivec2(gl_GlobalInvocationID.xy));
-}
-
-//!HOOK OUTPUT
-//!BIND LUTS
-//!BIND METADATA
-//!SAVE CHROMA_BOUNDARY
-//!COMPONENTS 1
-//!WIDTH 361
-//!HEIGHT 129
-//!COMPUTE 16 8
-//!DESC tone mapping (astra, chroma boundary)
-
-// CHROMA_BOUNDARY stores chroma in units of chroma_unit(tone) per hue and row.
-// Columns 0..360 cover the hue circle in degrees, with 360 repeating 0.
-// Search after LUT generation using the same tone range, chroma shapers and
-// RGB interpolation as the application pass. Test finite, nonnegative RGB
-// along each hue ray within the representable chroma coordinates.
-const int FORWARD_LUT_SIZE = 65;
-const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
-const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
-const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
-const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
-const int FORWARD_LUT_ROW = 0;
-const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
-const float CHROMA_RATIO_SCALE = 0.25;
-const float CHROMA_X_LIMIT = 2.5;
-const float CHROMA_Y_LIMIT = 3.0;
-
-// The profile sets the chroma scale at each tone. A zero scale collapses
-// the black row to neutral and needs a one-sided boundary estimate.
-float chroma_unit(float tone) {
-    return max(tone, 0.0);
-}
-
-const float TAU = 6.283185307179586;
-const int BOUNDARY_HUE_INTERVALS = 360;
-const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
-
-float encode_signed_coordinate(float value, float limit) {
-    float maximum_magnitude = limit / (limit + CHROMA_RATIO_SCALE);
-    float signed_magnitude = value / (abs(value) + CHROMA_RATIO_SCALE) / maximum_magnitude;
-    return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
-}
-
-vec2 encode_chroma_coordinates(vec2 ratio) {
-    return vec2(
-        encode_signed_coordinate(ratio.x, CHROMA_X_LIMIT),
-        encode_signed_coordinate(ratio.y, CHROMA_Y_LIMIT)
-    );
-}
-
-ivec2 reverse_atlas_texel(ivec3 texel) {
-    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
-}
-
-vec3 boundary_fetch_rgb(ivec3 texel) {
-    return texelFetch(LUTS_raw, reverse_atlas_texel(texel), 0).rgb;
-}
-
-vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
-    vec2 encoded = encode_chroma_coordinates(ratio);
-    vec2 position = encoded * float(REVERSE_CHROMA_LUT_LAST);
-    ivec2 lower = ivec2(floor(position));
-    ivec2 upper = min(lower + ivec2(1), ivec2(REVERSE_CHROMA_LUT_LAST));
-    vec2 weight = fract(position);
-
-    // At an exact tone row, the final pass's tetrahedral interpolation reduces
-    // to these two triangles. Bilinear interpolation here would measure a
-    // different RGB boundary, especially around highly saturated blues.
-    bool a_major = weight.x >= weight.y;
-    ivec2 middle = a_major ? ivec2(upper.x, lower.y) : ivec2(lower.x, upper.y);
-    vec3 v0 = boundary_fetch_rgb(ivec3(lightness_index, lower));
-    vec3 v1 = boundary_fetch_rgb(ivec3(lightness_index, middle));
-    vec3 v2 = boundary_fetch_rgb(ivec3(lightness_index, upper));
-    return LUTS_mul * (v0 + max(weight.x, weight.y) * (v1 - v0) +
-                       min(weight.x, weight.y) * (v2 - v1));
-}
-
-bool boundary_rgb_is_valid(vec3 rgb) {
-    return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
-}
-
-bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
-    return boundary_rgb_is_valid(boundary_inverse_rgb(ratio, lightness_index));
-}
-
-// Bracket spacing and refinement accuracy apply to the boundary LUT only.
-const int BOUNDARY_BRACKET_STEPS = 8;
-const int BOUNDARY_BISECTION_STEPS = 12;
-const float BOUNDARY_STORAGE_SCALE = 0.999;
-
-float find_chroma_boundary(vec2 direction, int lightness_index) {
-    vec2 bounds = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) /
-                  max(abs(direction), vec2(1e-6));
-    float ratio_max = min(bounds.x, bounds.y);
-
-    float lower = 0.0;
-    float upper = ratio_max;
-    bool found_boundary = false;
-    // Bracket the first invalid probe along this hue ray, then bisect.
-    // An invalid interval between probes can be missed.
-    for (int step_index = 1; step_index <= BOUNDARY_BRACKET_STEPS; step_index++) {
-        float probe = ratio_max * (float(step_index) / float(BOUNDARY_BRACKET_STEPS));
-        if (!boundary_ratio_is_valid(direction * probe, lightness_index)) {
-            upper = probe;
-            found_boundary = true;
-            break;
-        }
-        lower = probe;
-    }
-    if (found_boundary) {
-        for (int iteration = 0; iteration < BOUNDARY_BISECTION_STEPS; iteration++) {
-            float middle = 0.5 * (lower + upper);
-            if (boundary_ratio_is_valid(direction * middle, lightness_index)) {
-                lower = middle;
-            } else {
-                upper = middle;
-            }
-        }
-    }
-    return lower;
-}
-
-// As tone approaches a zero black point from above, the first nonblack
-// row contributes the texel at ceil(position) in chroma texel coordinates.
-// Its RGB signs stay fixed until the ray crosses a grid line on either
-// axis. Visit each interval in order because a ray can reenter the gamut.
-float find_black_row_chroma_boundary(vec2 direction) {
-    vec2 direction_magnitude = max(abs(direction), vec2(1e-9));
-    vec2 limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT);
-    vec2 extent = limit / direction_magnitude;
-    float ratio_max = min(extent.x, extent.y);
-    vec2 encoded_step = (limit / (limit + CHROMA_RATIO_SCALE)) /
-                        (0.5 * float(REVERSE_CHROMA_LUT_LAST));
-    vec2 next_knot = vec2(1.0);
-    float entry_ratio = 0.0;
-
-    // From the grid center each axis can cross at most half its intervals.
-    for (int knot = 0; knot <= REVERSE_CHROMA_LUT_LAST; knot++) {
-        vec2 encoded_knot = next_knot * encoded_step;
-        // Invert the shaper to compare the two crossings in chroma ratio.
-        vec2 crossings = (CHROMA_RATIO_SCALE * encoded_knot) /
-                         (max(1.0 - encoded_knot, vec2(1e-9)) * direction_magnitude);
-        float next_ratio = min(min(crossings.x, crossings.y), ratio_max);
-        float probe = 0.5 * (entry_ratio + next_ratio);
-        vec2 ratio = direction * probe;
-        vec2 position = encode_chroma_coordinates(ratio) * float(REVERSE_CHROMA_LUT_LAST);
-        vec3 rgb = LUTS_mul * boundary_fetch_rgb(ivec3(1, ivec2(ceil(position))));
-        if (!boundary_rgb_is_valid(rgb)) {
-            return entry_ratio;
-        }
-        if (next_ratio >= ratio_max) {
-            break;
-        }
-        next_knot += vec2(lessThanEqual(crossings, vec2(next_ratio)));
-        entry_ratio = next_ratio;
-    }
-    return ratio_max;
-}
-
-vec2 boundary_direction(int column) {
-    float hue = TAU * float(column) / float(BOUNDARY_HUE_INTERVALS);
-    return vec2(cos(hue), sin(hue));
-}
-
-void hook() {
-    ivec2 position = ivec2(gl_GlobalInvocationID.xy);
-    if (position.x >= BOUNDARY_HUE_INTERVALS ||
-        position.y > BOUNDARY_LIGHTNESS_INTERVALS) {
-        return;
-    }
-    vec2 direction = boundary_direction(position.x);
-    float boundary = position.y == 0 && chroma_unit(output_min_tone) <= 0.0
-        ? find_black_row_chroma_boundary(direction)
-        : find_chroma_boundary(direction, position.y);
-
-    // Leave room for rounding when the scalar boundary texture is half-float.
-    // Interpolation can still overestimate a curved boundary; the final pass
-    // validates its actual RGB result and handles that case separately.
-    vec4 value = vec4(boundary * BOUNDARY_STORAGE_SCALE, 0.0, 0.0, 1.0);
-    imageStore(out_image, position, value);
-    if (position.x == 0) {
-        imageStore(out_image, ivec2(BOUNDARY_HUE_INTERVALS, position.y), value);
-    }
 }
 
 //!HOOK OUTPUT
@@ -5027,7 +4845,6 @@ void hook() {
 //!BIND HOOKED
 //!BIND LUTS
 //!BIND DETAIL
-//!BIND CHROMA_BOUNDARY
 //!BIND MAPPING
 //!DESC tone mapping (astra)
 
@@ -5044,18 +4861,13 @@ const int CURVE_SIZE = curve_segments.length();
 const int FORWARD_LUT = 0;
 const int REVERSE_LUT = 1;
 
-const float TAU = 6.283185307179586;
-const int BOUNDARY_HUE_INTERVALS = 360;
-const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
-
 // The signed chroma shaper concentrates both chroma ratio axes near
 // neutral. The limits bound the two representable ratios independently.
 const float CHROMA_RATIO_SCALE = 0.25;
 const float CHROMA_X_LIMIT = 2.5;
 const float CHROMA_Y_LIMIT = 3.0;
 
-// The profile sets the chroma scale at each tone. A zero scale collapses
-// the black row to neutral and needs a one-sided boundary estimate.
+// The profile's chroma scale collapses the black row to neutral.
 float chroma_unit(float tone) {
     return max(tone, 0.0);
 }
@@ -5210,8 +5022,7 @@ vec3 encode_forward_coordinates(vec3 exposed_rgb) {
     return pq_eotf_inv(relative_to_absolute_rgb(exposed_rgb, bounded_rgb));
 }
 
-// Chroma compression and every reverse lookup share one lightness slice.
-// Keep its LUT coordinate separate from the profile's physical chroma scale.
+// Keep the LUT coordinate separate from the profile's physical chroma scale.
 struct ReverseSlice {
     float coordinate;
     float unit;
@@ -5222,13 +5033,12 @@ ReverseSlice reverse_slice(float lightness, DisplayRange display) {
     return ReverseSlice(encode_output_lightness(tone, display), chroma_unit(tone));
 }
 
-float safe_chroma_unit(ReverseSlice slice) {
-    return max(slice.unit, 1e-6);
-}
-
-vec3 encode_reverse_coordinates(ReverseSlice slice, vec2 chroma) {
-    vec2 ratio = chroma / safe_chroma_unit(slice);
-    return vec3(slice.coordinate, encode_chroma_coordinates(ratio));
+vec2 reverse_chroma_ratio(ReverseSlice slice, vec2 chroma) {
+    // Fit only the representable LUT coordinates. Scale both axes together
+    // to preserve hue when the requested point lies outside the rectangle.
+    vec2 extent = abs(chroma) / vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT);
+    float divisor = max(max(slice.unit, 1e-6), max(extent.x, extent.y));
+    return slice.unit > 0.0 ? chroma / divisor : vec2(0.0);
 }
 
 vec3 sample_forward_lut(vec3 rgb) {
@@ -5240,9 +5050,65 @@ vec3 apply_exposure(vec3 rgb, float scale) {
     return rgb * scale;
 }
 
-vec3 sample_reverse_lut(ReverseSlice slice, vec2 chroma) {
-    vec3 coordinates = encode_reverse_coordinates(slice, chroma);
+vec3 sample_reverse_lut(ReverseSlice slice, vec2 ratio) {
+    vec3 coordinates = vec3(slice.coordinate, encode_chroma_coordinates(ratio));
     return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
+}
+
+bool finite_rgb(vec3 rgb) {
+    return !any(isnan(rgb)) && !any(isinf(rgb));
+}
+
+bool valid_rgb(vec3 rgb) {
+    return all(greaterThanEqual(rgb, vec3(0.0))) && finite_rgb(rgb);
+}
+
+// Intersection of a segment from an in-gamut sample to an out-of-gamut
+// sample with the first RGB plane. Positive channels impose no upper bound.
+float boundary_fraction(vec3 inside, vec3 outside) {
+    vec3 t = inside / max(inside - outside, vec3(1e-20));
+    t = mix(vec3(1.0), t, lessThan(outside, vec3(0.0)));
+    return min(t.r, min(t.g, t.b));
+}
+
+// A tone change can reduce the available chroma at this hue. Keep every
+// valid sample untouched, even at a primary or above reference white.
+vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
+    vec2 ratio = reverse_chroma_ratio(slice, chroma);
+    vec3 outside = sample_reverse_lut(slice, ratio);
+    if (valid_rgb(outside))
+        return outside;
+
+    // Start near the requested point. Double the retreat along the same
+    // tone and hue until we bracket the boundary or reach neutral.
+    float upper = 1.0;
+    float lower = 0.0;
+    vec3 inside = vec3(0.0);
+    const float first_step = 1.0 / 32.0; // Five doublings reach zero chroma.
+    for (float step_size = first_step; step_size <= 1.0; step_size *= 2.0) {
+        lower = 1.0 - step_size;
+        inside = sample_reverse_lut(slice, lower * ratio);
+        if (valid_rgb(inside))
+            break;
+        upper = lower;
+        outside = inside;
+    }
+    if (!valid_rgb(inside))
+        return vec3(0.0);
+
+    // Refine the intersection on the curved LUT path. A non-finite
+    // outer sample cannot define a secant, so bisect that interval.
+    float t = finite_rgb(outside) ? boundary_fraction(inside, outside) : 0.5;
+    vec3 candidate = sample_reverse_lut(slice, mix(lower, upper, t) * ratio);
+    if (valid_rgb(candidate))
+        inside = candidate;
+    else
+        outside = candidate;
+
+    if (!finite_rgb(outside))
+        return inside;
+    // Remove only round-off below zero at the final intersection.
+    return max(mix(inside, outside, boundary_fraction(inside, outside)), 0.0);
 }
 
 const float CURVE_MIDPOINT = 0.5;
@@ -5330,93 +5196,9 @@ float curve_chroma_gain(float tone) {
     return curve_contrast_gain(weight);
 }
 
-bool chroma_correction_is_valid(vec2 chroma, ReverseSlice slice, vec3 rgb) {
-    // Reject coordinates that would be silently clipped by the LUT shapers.
-    // Clipping components independently can change hue.
-    vec2 ratio_limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) * safe_chroma_unit(slice);
-    if (any(greaterThan(abs(chroma), ratio_limit))) {
-        return false;
-    }
-
-    // Apply the same finite, nonnegative RGB test as the boundary pass.
-    // A channel above reference white can still pass this test.
-    return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
-}
-
-float boundary_hue(vec2 chroma) {
-    return fract(atan(chroma.y, chroma.x) / TAU + 1.0);
-}
-
-float sample_chroma_boundary(vec2 chroma, ReverseSlice slice) {
-    float hue = boundary_hue(chroma);
-    ivec2 last_texel = ivec2(BOUNDARY_HUE_INTERVALS, BOUNDARY_LIGHTNESS_INTERVALS);
-    vec2 position = vec2(hue, slice.coordinate) * vec2(last_texel);
-    // The duplicated hue-zero column preserves interpolation across the seam.
-    vec2 coordinates = (position + 0.5) / CHROMA_BOUNDARY_size;
-    float ratio = CHROMA_BOUNDARY_mul *
-                  textureLod(CHROMA_BOUNDARY_raw, coordinates, 0.0).x;
-    // Match encode_reverse_coordinates even when the lookup clamps tone.
-    return max(ratio, 0.0) * safe_chroma_unit(slice);
-}
-
-vec2 constrain_chroma(vec2 chroma, ReverseSlice slice) {
-    if (slice.unit <= 0.0) {
-        return vec2(0.0);
-    }
-    if (all(equal(chroma, vec2(0.0)))) {
-        return chroma;
-    }
-
-    // Start the rational soft knee at 80% of the interpolated chroma limit.
-    // The mapped chroma approaches that limit as the input increases.
-    const float knee = 0.8;
-    float magnitude = length(chroma);
-    float limit = sample_chroma_boundary(chroma, slice);
-    float knee_chroma = knee * limit;
-    if (magnitude <= knee_chroma) {
-        return chroma;
-    }
-    float span = limit - knee_chroma;
-    float excess = magnitude - knee_chroma;
-    float mapped_chroma = knee_chroma + span * excess / (span + excess);
-    return chroma * (mapped_chroma / magnitude);
-}
-
-// Each fallback step samples the reverse LUT for one out-of-gamut pixel.
-const int CHROMA_FALLBACK_STEPS = 12;
-
-vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
-    vec3 rgb = sample_reverse_lut(slice, chroma);
-    if (chroma_correction_is_valid(chroma, slice, rgb)) {
-        return rgb;
-    }
-
-    // If the mapped RGB or chroma coordinates fail validation, test
-    // smaller chroma at the same lightness and hue. Keep each passing RGB
-    // so returning the last accepted candidate needs no extra LUT lookup.
-    vec3 neutral = sample_reverse_lut(slice, vec2(0.0));
-    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), slice, neutral)
-        ? neutral : vec3(0.0);
-    float lower_scale = 0.0;
-    float upper_scale = 1.0;
-    for (int iteration = 0; iteration < CHROMA_FALLBACK_STEPS; iteration++) {
-        float middle_scale = 0.5 * (lower_scale + upper_scale);
-        vec2 candidate_chroma = chroma * middle_scale;
-        vec3 candidate_rgb = sample_reverse_lut(slice, candidate_chroma);
-        if (chroma_correction_is_valid(candidate_chroma, slice, candidate_rgb)) {
-            lower_scale = middle_scale;
-            valid_rgb = candidate_rgb;
-        } else {
-            upper_scale = middle_scale;
-        }
-    }
-    return valid_rgb;
-}
-
 // Adapt the BT.2390/BT.2408 ICtCp chroma ratio to Astra's lightness axis.
 // Use the smaller-to-larger lightness ratio for both brightening and
-// darkening, smooth its attenuation, and apply the local contrast gain
-// before compressing chroma against the gamut boundary.
+// darkening, smooth its attenuation, and apply the local contrast gain.
 // [Report ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408)
 //
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
@@ -5500,7 +5282,7 @@ vec3 tone_mapping(vec3 tone_color, DisplayRange display) {
         tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
     );
     ReverseSlice slice = reverse_slice(mapped_tone, display);
-    return recover_gamut_rgb(slice, constrain_chroma(desired_chroma, slice));
+    return recover_gamut_rgb(slice, desired_chroma);
 }
 
 vec4 hook() {
