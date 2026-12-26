@@ -3541,6 +3541,7 @@ void hook() { update_metering_metadata(); }
 //!SAVE LUTS
 //!WIDTH 4225
 //!HEIGHT 195
+//!COMPONENTS 4
 //!COMPUTE 128 1
 //!DESC tone mapping (astra, lut generation)
 
@@ -3954,8 +3955,9 @@ float evaluate_tone_curve(ToneCurve curve, float x) {
 
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
 // PQ coordinates encode absolute RGB in nits. Each entry stores curve-domain
-// lightness and two signed working-space chroma components. The reverse LUT
-// packs their shaped ratios as x = u + 65*v, with tone in rows 65..193.
+// lightness, two signed chroma components and a protection weight in W.
+// The reverse LUT packs the shaped chroma ratios as x = u + 65*v, with
+// tone in rows 65..193. Its fourth component is unused.
 // Row 194 dispatches 1024 curve samples at tone = index / 1023.
 // The curve lives in the FP32 display buffer, independent of atlas precision.
 // Keep the matching dimensions, offsets and shapers in the tone mapping,
@@ -4031,20 +4033,37 @@ vec3 atlas_to_reverse_coordinates(ivec2 atlas_position) {
     );
 }
 
-void store_atlas(ivec2 atlas_position, vec3 value) {
-    imageStore(out_image, atlas_position, vec4(value, 1.0));
+// A bright, saturated colour can reach its peak chroma well before its
+// tone reaches display white. Let these colours retain more chroma on
+// the shoulder. Use only the source profile, independent of the output gamut.
+//
+// For linear RGB x and the profile's Y row, use (Y(x) - min(x))^4 / Y(x^4).
+// Removing the common floor rejects neutrals. The fourth moment penalizes
+// energy concentrated in one channel. The ratio is scale invariant and
+// bounded by one for nonnegative x and normalized positive Y weights.
+// The smooth transition is empirical. On the BT.2020 primary axes the
+// ratio is at most 0.678^3. Equal red and green with zero blue give
+// approximately 0.941^3.
+float chroma_protection(vec3 rgb) {
+    vec3 squared = rgb * rgb;
+    float fourth_moment = rgb_to_xyz(squared * squared).y;
+    float signal = max(rgb_to_xyz(rgb).y - min(min(rgb.r, rgb.g), rgb.b), 0.0);
+    float signal2 = signal * signal;
+    float ratio = signal2 * signal2 / max(fourth_moment, 1e-20);
+    return smoothstep(1.0 / 3.0, 5.0 / 6.0, ratio);
 }
 
 void generate_forward_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_forward_coordinates(atlas_position);
     vec3 relative_rgb = decode_forward_coordinates(coordinates);
-    store_atlas(atlas_position, relative_rgb_to_tone_color(relative_rgb));
+    vec3 value = relative_rgb_to_tone_color(relative_rgb);
+    imageStore(out_image, atlas_position, vec4(value, chroma_protection(relative_rgb)));
 }
 
 void generate_reverse_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_reverse_coordinates(atlas_position);
     vec3 tone_color = decode_reverse_coordinates(coordinates);
-    store_atlas(atlas_position, tone_color_to_relative_rgb(tone_color));
+    imageStore(out_image, atlas_position, vec4(tone_color_to_relative_rgb(tone_color), 1.0));
 }
 
 bool finite_float(float value) {
@@ -4918,10 +4937,10 @@ ivec2 reverse_atlas_texel(ivec3 texel) {
     return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
 }
 
-vec3 fetch_lut3d_raw(int lut, ivec3 texel) {
+vec4 fetch_lut3d_raw(int lut, ivec3 texel) {
     ivec2 position = lut == FORWARD_LUT
         ? forward_atlas_texel(texel) : reverse_atlas_texel(texel);
-    return texelFetch(LUTS_raw, position, 0).rgb;
+    return texelFetch(LUTS_raw, position, 0);
 }
 
 // Select the two middle vertices of the tetrahedron and sort the fractional
@@ -4957,7 +4976,7 @@ ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
     );
 }
 
-vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
+vec4 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
     ivec3 last_texel = lut == FORWARD_LUT
         ? ivec3(FORWARD_LUT_LAST)
         : ivec3(
@@ -4979,12 +4998,12 @@ vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
     ivec3 texel1 = select_lut_texel(lower_texel, upper_texel, second_axes);
     ivec3 texel2 = select_lut_texel(lower_texel, upper_texel, third_axes);
 
-    vec3 value0 = fetch_lut3d_raw(lut, lower_texel);
-    vec3 value1 = fetch_lut3d_raw(lut, texel1);
-    vec3 value2 = fetch_lut3d_raw(lut, texel2);
-    vec3 value3 = fetch_lut3d_raw(lut, upper_texel);
+    vec4 value0 = fetch_lut3d_raw(lut, lower_texel);
+    vec4 value1 = fetch_lut3d_raw(lut, texel1);
+    vec4 value2 = fetch_lut3d_raw(lut, texel2);
+    vec4 value3 = fetch_lut3d_raw(lut, upper_texel);
 
-    vec3 interpolated = value0
+    vec4 interpolated = value0
                       + weights.x * (value1 - value0)
                       + weights.y * (value2 - value1)
                       + weights.z * (value3 - value2);
@@ -5041,7 +5060,7 @@ vec2 reverse_chroma_ratio(ReverseSlice slice, vec2 chroma) {
     return slice.unit > 0.0 ? chroma / divisor : vec2(0.0);
 }
 
-vec3 sample_forward_lut(vec3 rgb) {
+vec4 sample_forward_lut(vec3 rgb) {
     vec3 coordinates = encode_forward_coordinates(rgb);
     return sample_lut_tetrahedral(coordinates, FORWARD_LUT);
 }
@@ -5052,7 +5071,7 @@ vec3 apply_exposure(vec3 rgb, float scale) {
 
 vec3 sample_reverse_lut(ReverseSlice slice, vec2 ratio) {
     vec3 coordinates = vec3(slice.coordinate, encode_chroma_coordinates(ratio));
-    return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
+    return sample_lut_tetrahedral(coordinates, REVERSE_LUT).rgb;
 }
 
 bool finite_rgb(vec3 rgb) {
@@ -5167,7 +5186,7 @@ float curve_local_slope(float x) {
     ));
 }
 
-float chroma_correction_attenuation(float x, float rate, float threshold) {
+float chroma_correction_attenuation(float x, float rate, float threshold, float protection) {
     // Preserve the identity endpoint; threshold == 1 remains a hard switch.
     if (x >= 1.0) {
         return 1.0;
@@ -5183,9 +5202,13 @@ float chroma_correction_attenuation(float x, float rate, float threshold) {
     );
     // For threshold < 1, flat endpoint slopes smooth the cutoff and the
     // equal-lightness crossing.
-    // Rate accelerates fading; rate == 0 retains the smoothstep baseline.
+    // Rate accelerates fading from the smoothstep baseline.
     float smooth_ratio = norm * norm * (3.0 - 2.0 * norm);
-    return pow(smooth_ratio, 1.0 + rate);
+    float attenuation = pow(smooth_ratio, 1.0 + rate);
+    // Relax only the rate-dependent loss. Fade protection back out under
+    // extreme compression. Both endpoints and rate == 0 stay unchanged.
+    float weight = protection * smoothstep(0.15, 0.65, smooth_ratio);
+    return mix(attenuation, smooth_ratio, weight);
 }
 
 // Relax towards unity as toe/shoulder compression flattens the curve.
@@ -5204,14 +5227,17 @@ float curve_chroma_gain(float tone) {
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
 // [A Colour Appearance Model based on Jzazbz Colour Space](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
 // [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
-vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float contrast_gain) {
+vec2 correct_chroma(
+    vec2 chroma, float input_tone, float mapped_tone, float contrast_gain, float protection
+) {
     float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
     float ratio_safe = max(ratio_scaled, 0.0);
     float attenuation = chroma_correction_attenuation(
         ratio_safe,
         chroma_correction_rate,
-        chroma_correction_threshold
+        chroma_correction_threshold,
+        input_tone > mapped_tone ? protection : 0.0
     );
     return chroma * contrast_gain * attenuation;
 }
@@ -5270,7 +5296,7 @@ float recover_highlight_lightness(float tone, float mapped, float weight, Displa
     return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
-vec3 tone_mapping(vec3 tone_color, DisplayRange display) {
+vec3 tone_mapping(vec4 tone_color, DisplayRange display) {
     float mapped_tone = sample_tone_curve_lut(tone_color.x);
     if (detail_recovery > 0.0) {
         float weight = highlight_detail_weight(tone_color.x, display.white);
@@ -5279,7 +5305,7 @@ vec3 tone_mapping(vec3 tone_color, DisplayRange display) {
         }
     }
     vec2 desired_chroma = correct_chroma(
-        tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
+        tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x), tone_color.w
     );
     ReverseSlice slice = reverse_slice(mapped_tone, display);
     return recover_gamut_rgb(slice, desired_chroma);
@@ -5290,7 +5316,7 @@ vec4 hook() {
     vec4 state = display_snapshot;
     DisplayRange display = DisplayRange(state.y, state.z, state.w);
     vec3 exposed_rgb = apply_exposure(color.rgb, state.x);
-    vec3 input_color = sample_forward_lut(exposed_rgb);
+    vec4 input_color = sample_forward_lut(exposed_rgb);
     color.rgb = tone_mapping(input_color, display);
     return color;
 }
