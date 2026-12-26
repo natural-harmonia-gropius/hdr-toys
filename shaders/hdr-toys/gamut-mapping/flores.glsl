@@ -458,16 +458,21 @@ void local_axes(vec3 rgb, View view, out vec3 light, out vec3 hue) {
     hue = basis * p.hueNormal;
 }
 
-const float LOW_BASE = 0.015;
-const float LOW_GROWTH = 0.012;
-const float GREEN_SCALE = 0.50;
-const float HIGH_WIDTH = 0.032;
+// Keep distinct toe widths so two channels approaching zero together
+// still carry hue differences. All widths scale with the source signal.
+const float LOW_RED = 0.032;
+const float LOW_GREEN = 0.022;
+const float LOW_BLUE = 0.021;
+const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
-const float J_WEIGHT = 1.15;
-const float HUE_WEIGHT = 1.60;
-const float REGULARIZATION = 0.08;
+const float J_WEIGHT = 1.25;
+const float HUE_WEIGHT = 1.20;
+const float HUE_GAIN = 4.0;
+const float HUE_SCALE = 0.625;
+const float BLUE_WEIGHT = 0.25;
+const float REGULARIZATION = 0.025;
 const float RELAXATION = 0.65;
 const int ITERATIONS = 6;
 
@@ -479,7 +484,7 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = d * (LOW_BASE + LOW_GROWTH * d) * vec3(1.0, GREEN_SCALE, 1.0);
+    low = d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE);
     high = HIGH_WIDTH * room * max(3.0 - room * room, 0.0);
     return fit(raw, low, high);
 }
@@ -489,6 +494,16 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
     mat3 grad;
     vec2 tangent = vec2(-target.z, target.y) / max(length(target.yz), 1e-9);
 
+    // Near a primary, two lower knees can squeeze a range of hues onto
+    // one edge. Increase the tangential penalty inside an ellipsoid in
+    // linear target RGB. Its longer blue axis keeps the penalty active
+    // through saturated blues. The axis weights are empirical.
+    // Freeze the metric at the first fit for all six updates.
+    const vec3 metric = HUE_SCALE * vec3(1.0, 1.0, BLUE_WEIGHT);
+    float radius2 = dot(first * first, metric);
+    float spare = max(1.0 - radius2, 0.0);
+    float hue_weight = HUE_WEIGHT + HUE_GAIN * spare * spare;
+
     // Damped diagonal Gauss-Newton. In addition to squared distance,
     // weight the lightness and hue-tangential residuals. Anchor the RGB
     // proposal to the source to retain separation beyond the first knee.
@@ -496,9 +511,9 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
         vec3 error = target - evaluate_target(y, view, grad);
         vec3 hue = tangent.x * grad[1] + tangent.y * grad[2];
         vec3 force = J_WEIGHT * error.x * grad[0] + error.y * grad[1] + error.z * grad[2]
-                   + (HUE_WEIGHT - 1.0) * dot(tangent, error.yz) * hue;
+                   + (hue_weight - 1.0) * dot(tangent, error.yz) * hue;
         vec3 diag = J_WEIGHT * grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]
-                  + (HUE_WEIGHT - 1.0) * hue * hue;
+                  + (hue_weight - 1.0) * hue * hue;
         float anchor = REGULARIZATION * dot(diag, vec3(1.0 / 3.0));
         vec3 proposal = y + (force + anchor * (raw - y)) / (diag + anchor);
         y = mix(y, fit(proposal, low, high), RELAXATION);
@@ -652,16 +667,21 @@ vec3 fit_gray(vec3 raw, float high) {
     return mix(raw, 1.0 - gap, greaterThan(t, vec3(0.0)));
 }
 
-const float LOW_BASE = 0.015;
-const float LOW_GROWTH = 0.012;
-const float GREEN_SCALE = 0.50;
-const float HIGH_WIDTH = 0.032;
+// Keep distinct toe widths so two channels approaching zero together
+// still carry hue differences. All widths scale with the source signal.
+const float LOW_RED = 0.032;
+const float LOW_GREEN = 0.022;
+const float LOW_BLUE = 0.021;
+const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
-const float J_WEIGHT = 1.15;
-const float HUE_WEIGHT = 1.60;
-const float REGULARIZATION = 0.08;
+const float J_WEIGHT = 1.25;
+const float HUE_WEIGHT = 1.20;
+const float HUE_GAIN = 4.0;
+const float HUE_SCALE = 0.625;
+const float BLUE_WEIGHT = 0.25;
+const float REGULARIZATION = 0.025;
 const float RELAXATION = 0.65;
 const int ITERATIONS = 6;
 
@@ -673,7 +693,7 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = d * (LOW_BASE + LOW_GROWTH * d) * vec3(1.0, GREEN_SCALE, 1.0);
+    low = d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE);
     high = HIGH_WIDTH * room * max(3.0 - room * room, 0.0);
     return fit(raw, low, high);
 }
