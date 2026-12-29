@@ -1,6 +1,4 @@
 // Astra, a tone mapping operator designed to preserve the creator's intent
-// Output is nonnegative linear BT.2020. Preserve superwhite channels for
-// the downstream gamut mapper.
 
 //!PARAM PTS
 //!TYPE float
