@@ -5197,12 +5197,31 @@ float chroma_correction_attenuation(float x, float rate, float protection) {
     return mix(attenuation, smooth_ratio, weight);
 }
 
-// Relax towards unity as toe/shoulder compression flattens the curve.
-// A flat segment leaves chroma unchanged by the contrast adjustment.
-float curve_chroma_gain(float tone) {
+// A raised black floor can make chroma peak and then fall as the input
+// rises through a steep toe. Measure relative contrast as d log T / d log x
+// on the compensated tone axis. The squared deficit fades out with zero
+// slope at unity. The bias onset and 3/2 exponent are empirical.
+const float SHADOW_CHROMA_BIAS_START = 0.25;
+
+float shadow_chroma_gain(float tone, float mapped, float slope) {
+    float relative = tone * slope / max(mapped, 1e-6);
+    float deficit = clamp(1.0 - relative, 0.0, 1.0);
+    float weight = smoothstep(SHADOW_CHROMA_BIAS_START, 1.0, contrast_bias)
+                 * min(chroma_correction_scaling, 1.0);
+    float gain = 1.0 - weight * deficit * deficit;
+    return gain * sqrt(gain);
+}
+
+float curve_chroma_gain(float tone, float mapped, float white) {
     if (contrast_bias == 0.0) return 1.0;
-    float weight = smoothstep(0.0, 1.0, curve_local_slope(tone) / curve_middle_slope());
-    return curve_contrast_gain(weight);
+    // Match the middle slope and relax towards unity as the curve flattens.
+    float slope = curve_local_slope(tone);
+    float weight = smoothstep(0.0, 1.0, slope / curve_middle_slope());
+    float gain = curve_contrast_gain(weight);
+    if (contrast_bias > SHADOW_CHROMA_BIAS_START && tone < CURVE_MIDPOINT * white) {
+        gain *= shadow_chroma_gain(tone, mapped, slope);
+    }
+    return gain;
 }
 
 // Adapt the BT.2390/BT.2408 ICtCp chroma ratio to Astra's lightness axis.
@@ -5289,8 +5308,9 @@ vec3 tone_mapping(vec4 tone_color, DisplayRange display) {
             mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight, display);
         }
     }
+    float contrast_gain = curve_chroma_gain(tone_color.x, mapped_tone, display.white);
     vec2 desired_chroma = correct_chroma(
-        tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x), tone_color.w
+        tone_color.yz, tone_color.x, mapped_tone, contrast_gain, tone_color.w
     );
     ReverseSlice slice = reverse_slice(mapped_tone, display);
     return recover_gamut_rgb(slice, desired_chroma);
