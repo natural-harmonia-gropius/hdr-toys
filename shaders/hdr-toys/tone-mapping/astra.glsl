@@ -51,6 +51,7 @@
 203.0
 
 //!PARAM contrast_ratio
+//!DESC Display contrast ratio (white / black, 0 for ideal black)
 //!TYPE float
 //!MINIMUM 0.0
 //!MAXIMUM 100000000.0
@@ -3401,13 +3402,15 @@ float reverse_tone_ceiling(float white) {
     return white + hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
 }
 
-// With contrast_ratio = 0, black is zero. Ratios between 0
-// and 1 put black above white.
+// Zero selects ideal black. A physical white-to-black ratio must exceed one.
+float display_black_tone() {
+    if (contrast_ratio <= 1.0)
+        return 0.0;
+    return luminance_to_tone(reference_white / contrast_ratio);
+}
+
 ToneRange display_tone_range() {
-    float black = contrast_ratio > 0.0
-        ? luminance_to_tone(reference_white / contrast_ratio)
-        : 0.0;
-    return ToneRange(black, luminance_to_tone(reference_white));
+    return ToneRange(display_black_tone(), luminance_to_tone(reference_white));
 }
 
 void publish_output_state(ExposureResult exposure, CurvePolicy curve) {

@@ -64,11 +64,18 @@
 1.0
 
 //!PARAM reference_white
-//!DESC Luminance of reference white in cd/m2 (shared with Astra)
+//!DESC Luminance of reference white in cd/m2
 //!TYPE float
 //!MINIMUM 1.0
 //!MAXIMUM 1000.0
 203.0
+
+//!PARAM contrast_ratio
+//!DESC Display contrast ratio (white / black, 0 for ideal black)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 100000000.0
+1000.0
 
 //!BUFFER FLORES_TRANSFORM
 //!VAR mat3 flores_rgb_axes
@@ -232,6 +239,7 @@ void hook() { prepare_transform(); }
 //!COMPUTE 16 8
 //!DESC gamut mapping (flores, lut generation)
 
+// Even identical profiles can shift gray if their viewing conditions differ.
 vec3 convert_rgb(vec3 source, mat3 axes) {
     if (flores_source == flores_target && all(equal(axes[2], vec3(1.0))))
         return source;
@@ -239,11 +247,26 @@ vec3 convert_rgb(vec3 source, mat3 axes) {
     return source.g * axes[2] + (d.x * axes[0] + d.y * axes[1]);
 }
 
+// Zero selects ideal black. A physical white-to-black ratio must exceed one.
+float display_black() {
+    if (contrast_ratio <= 1.0)
+        return 0.0;
+    return 1.0 / contrast_ratio;
+}
+
+// Reserve at most half the usable range for either knee.
+float knee_limit() {
+    return 0.5 * (1.0 - display_black());
+}
+
 // The shoulder has unit slope at the join and bounds the displacement by w.
 vec3 shoulder(vec3 t, vec3 w) {
     return t * w * inversesqrt(max(w * w + t * t, vec3(1e-20)));
 }
 
+// Partial adaptation can push gray outside the target gamut. Keep the soft
+// fit for neutral colors and fade in the LUT correction as chroma grows
+// relative to the white-point shift.
 float correction_weight(vec3 source, vec3 gray) {
     vec3 shift = gray - 1.0;
     float bias2 = dot(shift, shift);
@@ -255,10 +278,12 @@ float correction_weight(vec3 source, vec3 gray) {
     return chroma2 / max(chroma2 + level * level * bias2, 1e-20);
 }
 
-vec3 fit_gray(vec3 raw, float high) {
+// Keep the fitted toe on shifted grays. Compute the gap at white
+// first to avoid reversals in an FP16 gray ramp.
+vec3 fit_gray(vec3 raw, vec3 first, float high) {
     vec3 t = (raw - 1.0) + high;
     vec3 gap = high - shoulder(t, vec3(high));
-    return mix(raw, 1.0 - gap, greaterThan(t, vec3(0.0)));
+    return mix(first, 1.0 - gap, greaterThan(t, vec3(0.0)));
 }
 
 const mat3 XYZ_TO_XYZP = mat3(
@@ -428,7 +453,7 @@ void local_axes(vec3 rgb, View view, out vec3 light, out vec3 hue) {
 }
 
 // Different lower knee widths preserve hue differences when two channels
-// approach zero together.
+// approach display black together.
 const float LOW_RED = 0.032;
 const float LOW_GREEN = 0.022;
 const float LOW_BLUE = 0.021;
@@ -436,6 +461,7 @@ const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
+const float SHADOW_SIGNAL_WEIGHT = 0.01;
 const float J_WEIGHT = 1.25;
 const float HUE_WEIGHT = 1.20;
 const float HUE_GAIN = 4.0;
@@ -450,13 +476,13 @@ const int ITERATIONS = 6;
 vec3 fit(vec3 rgb, vec3 low, float high) {
     vec3 core = clamp(rgb, low, vec3(1.0 - high));
     vec3 t = rgb - core;
-    vec3 w = mix(low, vec3(high), greaterThan(t, vec3(0.0)));
+    vec3 w = mix(low - display_black(), vec3(high), greaterThan(t, vec3(0.0)));
     return core + shoulder(t, w);
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE);
-    high = HIGH_WIDTH * room * max(3.0 - room * room, 0.0);
+    low = display_black() + min(d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE), knee_limit());
+    high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
     return fit(raw, low, high);
 }
 
@@ -533,7 +559,7 @@ const float ABOVE = (HEADROOM / (1.0 + EXTENSION * HEADROOM)
 vec3 undo_fit(vec3 y, vec3 low, float high) {
     vec3 core = clamp(y, low, vec3(1.0 - high));
     vec3 t = y - core;
-    vec3 w = mix(low, vec3(high), greaterThan(t, vec3(0.0)));
+    vec3 w = mix(low - display_black(), vec3(high), greaterThan(t, vec3(0.0)));
     vec3 denom = max(w * w - t * t, max(1e-6 * w * w, vec3(1e-24)));
     return core + t * w * inversesqrt(denom);
 }
@@ -545,8 +571,9 @@ vec3 correction(vec3 source) {
     float room = length(max(1.0 - source, 0.0));
     vec3 low;
     float high;
-    vec3 first = initial_fit(raw, length(source), room, low, high);
-    if (all(equal(first, raw)))
+    float signal = length(max(source - display_black(), 0.0));
+    vec3 first = initial_fit(raw, signal, room, low, high);
+    if (signal == 0.0 || all(equal(first, raw)))
         return vec3(0.0);
 
     View view = make_view();
@@ -604,6 +631,19 @@ vec3 convert_rgb(vec3 source, mat3 axes) {
     return source.g * axes[2] + (d.x * axes[0] + d.y * axes[1]);
 }
 
+// Zero selects ideal black. A physical white-to-black ratio must exceed one.
+float display_black() {
+    if (contrast_ratio <= 1.0)
+        return 0.0;
+    return 1.0 / contrast_ratio;
+}
+
+// Reserve at most half the usable range for either knee.
+float knee_limit() {
+    return 0.5 * (1.0 - display_black());
+}
+
+// The shoulder has unit slope at the join and bounds the displacement by w.
 vec3 shoulder(vec3 t, vec3 w) {
     return t * w * inversesqrt(max(w * w + t * t, vec3(1e-20)));
 }
@@ -622,14 +662,16 @@ float correction_weight(vec3 source, vec3 gray) {
     return chroma2 / max(chroma2 + level * level * bias2, 1e-20);
 }
 
-// Only the upper knee affects shifted grays. Compute the gap first, then
-// subtract it from 1 to avoid reversals in an FP16 gray ramp.
-vec3 fit_gray(vec3 raw, float high) {
+// Keep the fitted toe on shifted grays. Compute the gap at white
+// first to avoid reversals in an FP16 gray ramp.
+vec3 fit_gray(vec3 raw, vec3 first, float high) {
     vec3 t = (raw - 1.0) + high;
     vec3 gap = high - shoulder(t, vec3(high));
-    return mix(raw, 1.0 - gap, greaterThan(t, vec3(0.0)));
+    return mix(first, 1.0 - gap, greaterThan(t, vec3(0.0)));
 }
 
+// Different lower knee widths preserve hue differences when two channels
+// approach display black together.
 const float LOW_RED = 0.032;
 const float LOW_GREEN = 0.022;
 const float LOW_BLUE = 0.021;
@@ -637,6 +679,7 @@ const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
+const float SHADOW_SIGNAL_WEIGHT = 0.01;
 const float J_WEIGHT = 1.25;
 const float HUE_WEIGHT = 1.20;
 const float HUE_GAIN = 4.0;
@@ -646,19 +689,23 @@ const float REGULARIZATION = 0.025;
 const float RELAXATION = 0.65;
 const int ITERATIONS = 6;
 
+// The soft knees preserve each channel within [low, 1 - high].
+// Highly saturated colors, especially reds, can lose some chroma.
 vec3 fit(vec3 rgb, vec3 low, float high) {
     vec3 core = clamp(rgb, low, vec3(1.0 - high));
     vec3 t = rgb - core;
-    vec3 w = mix(low, vec3(high), greaterThan(t, vec3(0.0)));
+    vec3 w = mix(low - display_black(), vec3(high), greaterThan(t, vec3(0.0)));
     return core + shoulder(t, w);
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE);
-    high = HIGH_WIDTH * room * max(3.0 - room * room, 0.0);
+    low = display_black() + min(d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE), knee_limit());
+    high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
     return fit(raw, low, high);
 }
 
+// The 64^3 LUT uses an 8x8 grid of blue slices. Within each slice,
+// red varies along x and green along y.
 const int GRID = 64;
 const int TILES = 8;
 const float GRID_WHITE = 46.0;
@@ -666,6 +713,9 @@ float peak_rgb(vec3 v) {
     return max(v.r, max(v.g, v.b));
 }
 
+// Two quadratics meet with equal slope at JOIN. White lies on node 46.
+// The rational extension above white keeps samples dense near white and
+// covers the per-channel bound of 1 + sqrt(2).
 const float JOIN = 0.625;
 const float WHITE_SLOPE = 0.4;
 const float EXTENSION = 0.625;
@@ -739,31 +789,41 @@ vec3 prepare_source(vec3 source, out float room) {
 vec3 map_gamut(vec3 source, vec3 raw, float room, vec3 gray) {
     vec3 low;
     float high;
-    vec3 first = initial_fit(raw, length(source), room, low, high);
+    float signal = length(max(source - display_black(), 0.0));
+    vec3 first = initial_fit(raw, signal, room, low, high);
     // Skip the LUT when every channel lies inside its protected interval.
     if (all(equal(first, raw)))
         return raw;
 
     float weight = correction_weight(source, gray);
     if (weight == 0.0)
-        return fit_gray(raw, high);
+        return fit_gray(raw, first, high);
 
+    // Near black, an interpolated correction can exceed a small toe
+    // displacement. Keep more of it for colors far outside the gamut.
+    if (signal == 0.0)
+        return first;
+    float black = display_black();
+    if (black > 0.0) {
+        vec3 move = raw - first;
+        float energy = dot(move, move) + SHADOW_SIGNAL_WEIGHT * signal * signal;
+        weight *= smoothstep(0.4 * black, black, signal) * energy / (energy + black * black);
+    }
     vec3 y = iterate(source, raw, low, high, first);
     // Fade out the correction near white, where hue becomes unstable.
     float fade = room * room / (room * room + WHITE_FADE * WHITE_FADE);
     return mix(first, y, fade * weight);
 }
 
-// flores expects linear RGB after tone mapping. Apply the display transfer
-// function after gamut mapping.
+// Both input and output use linear RGB with 1 at the respective reference white.
 vec4 map_pixel(vec4 pixel, mat3 axes, float input_scale) {
     float room;
     // Clamp negative inputs and rescale before roll-off. Values above source
     // white can still fall within the target range.
     vec3 source = prepare_source(max(pixel.rgb, 0.0) * input_scale, room);
     vec3 raw = convert_rgb(source, axes);
-    // Output RGB stays in [0, 1]. Alpha passes through unchanged.
-    pixel.rgb = clamp(map_gamut(source, raw, room, axes[2]), 0.0, 1.0);
+    // Output RGB stays in [display black, 1]. Alpha passes through unchanged.
+    pixel.rgb = clamp(map_gamut(source, raw, room, axes[2]), display_black(), 1.0);
     return pixel;
 }
 
