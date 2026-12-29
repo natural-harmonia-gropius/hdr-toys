@@ -44,6 +44,13 @@
 //!TYPE float
 0.0
 
+//!PARAM astra_primaries
+//!DESC Linear input and output RGB (0 = BT.2020, 1 = BT.709, 2 = P3-D65, 3 = P3-DCI)
+//!TYPE DEFINE
+//!MINIMUM 0
+//!MAXIMUM 3
+0
+
 //!PARAM reference_white
 //!TYPE float
 //!MINIMUM 1.0
@@ -189,6 +196,12 @@
 //!MAXIMUM 1
 0
 
+//!BUFFER ASTRA_RGB
+//!VAR mat3 astra_to_xyz
+//!VAR mat3 astra_from_xyz
+//!VAR vec3 astra_luma
+//!STORAGE
+
 //!BUFFER METERED
 //!VAR uint metered_max_rgb
 //!VAR uint metered_max_i
@@ -282,6 +295,8 @@
 //!BUFFER MAPPING
 //!VAR vec4 display_snapshot
 //!VAR vec2 curve_segments[1024]
+//!VAR vec2 shadow_limits[256]
+//!VAR float preview_primary_chroma
 //!STORAGE
 
 //!BUFFER METADATA
@@ -318,7 +333,59 @@
 //!STORAGE
 
 //!HOOK OUTPUT
+//!BIND ASTRA_RGB
+//!SAVE ASTRA_SETUP
+//!WIDTH 1
+//!HEIGHT 1
+//!COMPUTE 1 1
+//!DESC tone mapping (astra, matrix generation)
+
+// The tone operator preserves the input RGB basis. Meter native Y and
+// adapt the working XYZ to D65 so a change of white keeps grays neutral.
+struct RGBProfile {
+    vec2 r, g, b, white;
+};
+
+const vec2 D65 = vec2(0.3127, 0.3290);
+const RGBProfile PROFILES[] = RGBProfile[](
+    RGBProfile(vec2(0.708, 0.292), vec2(0.170, 0.797), vec2(0.131, 0.046), D65),
+    RGBProfile(vec2(0.640, 0.330), vec2(0.300, 0.600), vec2(0.150, 0.060), D65),
+    RGBProfile(vec2(0.680, 0.320), vec2(0.265, 0.690), vec2(0.150, 0.060), D65),
+    RGBProfile(vec2(0.680, 0.320), vec2(0.265, 0.690), vec2(0.150, 0.060), vec2(0.314, 0.351))
+);
+
+vec3 primary_xyz(vec2 xy) {
+    return vec3(xy, 1.0 - (xy.x + xy.y));
+}
+
+// Full CAT16 adaptation, with the reverse included in the inverse basis.
+mat3 adapt_white(vec3 white) {
+    const mat3 M16 = mat3(
+         0.401288, -0.250268, -0.002079,
+         0.650173,  1.204414,  0.048952,
+        -0.051461,  0.045854,  0.953127
+    );
+    vec3 gain = (M16 * (primary_xyz(D65) / D65.y)) / (M16 * white);
+    return inverse(M16) * mat3(gain * M16[0], gain * M16[1], gain * M16[2]);
+}
+
+void hook() {
+    RGBProfile p = PROFILES[astra_primaries];
+    vec3 white = primary_xyz(p.white) / p.white.y;
+    mat3 axes = mat3(primary_xyz(p.r), primary_xyz(p.g), primary_xyz(p.b));
+    vec3 scale = inverse(axes) * white;
+    mat3 native_rgb = mat3(axes[0] * scale.r, axes[1] * scale.g, axes[2] * scale.b);
+    astra_luma = transpose(native_rgb)[1];
+    mat3 basis = native_rgb;
+    if (any(notEqual(p.white, D65)))
+        basis = adapt_white(white) * basis;
+    astra_to_xyz = basis;
+    astra_from_xyz = inverse(basis);
+}
+
+//!HOOK OUTPUT
 //!BIND HOOKED
+//!BIND ASTRA_RGB
 //!SAVE METERING
 //!COMPONENTS 2
 //!WIDTH HOOKED.w HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
@@ -343,8 +410,7 @@ float pq_eotf_inv(float x) {
 }
 
 float rgb_to_luminance(vec3 rgb) {
-    const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
-    return dot(rgb, coefficients);
+    return dot(rgb, astra_luma);
 }
 
 // Clamp to finite, ordered bounds and map NaN to the lower bound.
@@ -367,7 +433,7 @@ float metering_max_rgb(vec3 rgb) {
     return metering_code(max(max(rgb.r, rgb.g), rgb.b));
 }
 
-// METERING stores PQ-encoded BT.2020 luminance in x and the PQ-encoded
+// METERING stores PQ-encoded native luminance in x and the PQ-encoded
 // RGB peak in y. Both channels are filtered in PQ space.
 vec2 metering_pair(vec3 rgb) {
     return vec2(metering_intensity(rgb), metering_max_rgb(rgb));
@@ -2330,6 +2396,7 @@ void hook() {
 //!BIND OUTPUT_TEMPORAL
 //!BIND METADATA
 //!BIND PREVIEW_DATA
+//!BIND ASTRA_RGB
 //!SAVE DETAIL
 //!WIDTH 1
 //!HEIGHT 1
@@ -2435,8 +2502,7 @@ float J_to_I(float J) {
 }
 
 float rgb_to_luminance(vec3 rgb) {
-    const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
-    return dot(rgb, coefficients);
+    return dot(rgb, astra_luma);
 }
 
 float sanitize_bounded(float value, float lower_bound, float upper_bound) {
@@ -3458,6 +3524,7 @@ void hook() { update_metering_metadata(); }
 //!BIND METADATA
 //!BIND OUTPUT_TEMPORAL
 //!BIND MAPPING
+//!BIND ASTRA_RGB
 //!SAVE LUTS
 //!WIDTH 4225
 //!HEIGHT 195
@@ -3513,26 +3580,6 @@ float iz_eotf(float x) {
 vec3 iz_eotf(vec3 x) {
     vec3 t = pow(x, vec3(1.0 / m2_z));
     return pow(max(t - c1, 0.0) / (c2 - c3 * t), vec3(1.0 / m1)) * pw;
-}
-
-// Linear BT.2020 RGB and XYZ use absolute light levels. The Y
-// coefficients match rgb_to_luminance() in metering.
-vec3 rgb_to_xyz(vec3 RGB) {
-    const mat3 M = mat3(
-        0.6369580483012914, 0.14461690358620832,  0.1688809751641721,
-        0.2627002120112671, 0.6779980715188708,   0.05930171646986196,
-        0.0,                0.028072693049087428, 1.060985057710791
-    );
-    return RGB * M;
-}
-
-vec3 xyz_to_rgb(vec3 XYZ) {
-    const mat3 M = mat3(
-         1.716651187971268, -0.355670783776392, -0.25336628137366,
-        -0.666684351832489,  1.616481236634939,  0.0157685458139111,
-         0.017639857445311, -0.042770613257809,  0.942103121235474
-    );
-    return XYZ * M;
 }
 
 const float b = 1.15;
@@ -3711,7 +3758,7 @@ WorkingColor apply_tone_lightness(float tone, vec2 chroma) {
 }
 
 vec3 relative_rgb_to_tone_color(vec3 relative_rgb) {
-    vec3 xyz = rgb_to_xyz(relative_rgb * reference_white);
+    vec3 xyz = astra_to_xyz * (relative_rgb * reference_white);
     WorkingColor color = apply_appearance_compensation(xyz_to_working(xyz));
     return vec3(working_to_tone(color), color.chroma);
 }
@@ -3719,7 +3766,7 @@ vec3 relative_rgb_to_tone_color(vec3 relative_rgb) {
 vec3 tone_color_to_relative_rgb(vec3 tone_color) {
     WorkingColor color = apply_tone_lightness(tone_color.x, tone_color.yz);
     vec3 xyz = working_to_xyz(remove_appearance_compensation(color));
-    return xyz_to_rgb(xyz) / max(reference_white, 1e-6);
+    return (astra_from_xyz * xyz) / max(reference_white, 1e-6);
 }
 
 const float CURVE_MIDPOINT = 0.5;
@@ -3927,14 +3974,14 @@ vec3 atlas_to_reverse_coordinates(ivec2 atlas_position) {
 }
 
 // The protection weight favors saturated colors with strong contributions
-// from multiple channels. For linear BT.2020 RGB x, the ratio is
+// from multiple channels. For linear RGB x, the ratio is
 //   (Y(x) - min(x))^4 / Y(x^4).
 // Subtracting the minimum channel suppresses neutrals. The fourth
 // moment penalizes colors dominated by one primary.
 float chroma_protection(vec3 rgb) {
     vec3 squared = rgb * rgb;
-    float fourth_moment = rgb_to_xyz(squared * squared).y;
-    float signal = max(rgb_to_xyz(rgb).y - min(min(rgb.r, rgb.g), rgb.b), 0.0);
+    float fourth_moment = dot(astra_luma, squared * squared);
+    float signal = max(dot(astra_luma, rgb) - min(min(rgb.r, rgb.g), rgb.b), 0.0);
     float signal2 = signal * signal;
     float ratio = signal2 * signal2 / max(fourth_moment, 1e-20);
     return smoothstep(1.0 / 3.0, 5.0 / 6.0, ratio);
@@ -3949,7 +3996,7 @@ void generate_forward_lut(ivec2 atlas_position) {
 }
 
 // The reverse LUT maps Jhk and two shaped chroma ratios to linear
-// BT.2020 RGB relative to reference white.
+// RGB relative to reference white.
 void generate_reverse_lut(ivec2 atlas_position) {
     vec3 coordinates = atlas_to_reverse_coordinates(atlas_position);
     vec3 tone_color = decode_reverse_coordinates(coordinates);
@@ -4000,6 +4047,15 @@ void generate_curve_lut(int index) {
     // Refresh the display state even when the curve is held.
     if (index == 0) {
         display_snapshot = vec4(exposure_scale, output_min_tone, output_max_tone, reverse_max_tone);
+        if (preview_metering > 0u) {
+            // Normalize the relative saturation guide at the HLG reference peak.
+            float peak = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                WorkingColor primary = xyz_to_working(1000.0 * astra_to_xyz[i]);
+                peak = max(peak, working_chroma(primary));
+            }
+            preview_primary_chroma = peak;
+        }
     }
     uint action = curve_temporal_action;
     // A redraw reuses the displayed curve, which can differ from
@@ -4034,6 +4090,49 @@ void generate_lut_atlas_texel(ivec2 atlas_position) {
 
 void hook() {
     generate_lut_atlas_texel(ivec2(gl_GlobalInvocationID.xy));
+}
+
+//!HOOK OUTPUT
+//!BIND MAPPING
+//!SAVE ASTRA_SHADOW
+//!WIDTH 256
+//!HEIGHT 1
+//!WHEN contrast_bias 0 > chroma_correction_scaling 0 > *
+//!COMPUTE 256 1
+//!DESC tone mapping (astra, shadow chroma)
+
+// A positive contrast adjustment can create a local maximum of
+// min(x/T, T/x) at the raised-black crossover T(x) = x. Limit each
+// branch by the smallest ratio still ahead, up to the midgray pivot.
+// The suffix minimum is the largest nondecreasing minorant at the knots.
+// Separate branches keep highlight recovery out of the brightening term.
+shared vec2 limits[256];
+
+vec2 shadow_ratios(float x) {
+    float p = x * float(curve_segments.length() - 1);
+    vec2 segment = curve_segments[int(p)];
+    float y = max(mix(segment.x, segment.y, fract(p)), 0.0);
+    // With ideal black, use the first segment's one-sided ratio at 0/0.
+    if (x == 0.0 && y == 0.0) {
+        x = 1.0 / float(curve_segments.length() - 1);
+        y = max(segment.y, 0.0);
+    }
+    return min(vec2(1.0), vec2(x, y) / max(vec2(y, x), vec2(1e-12)));
+}
+
+void hook() {
+    const uint count = gl_WorkGroupSize.x;
+    uint i = gl_LocalInvocationIndex;
+    float pivot = 0.5 * display_snapshot.z;
+    limits[i] = shadow_ratios(pivot * float(i) / float(count - 1u));
+    barrier();
+    for (uint step_size = 1u; step_size < count; step_size *= 2u) {
+        vec2 right = limits[min(i + step_size, count - 1u)];
+        barrier();
+        limits[i] = min(limits[i], right);
+        barrier();
+    }
+    shadow_limits[i] = limits[i];
 }
 
 //!HOOK OUTPUT
@@ -4768,7 +4867,7 @@ float chroma_unit(float tone) {
     return max(tone, 0.0);
 }
 
-// Encode absolute BT.2020 channels in nits as SMPTE ST 2084 (PQ) values.
+// Encode absolute RGB channels in nits as SMPTE ST 2084 (PQ) values.
 const float m1 = 2610.0 / 4096.0 / 4.0;
 const float m2 = 2523.0 / 4096.0 * 128.0;
 const float c1 = 3424.0 / 4096.0;
@@ -5071,50 +5170,45 @@ float chroma_correction_attenuation(float x, float rate, float protection) {
     return mix(attenuation, smooth_ratio, weight);
 }
 
-// A raised black level and a steep toe can make chroma fall as tone rises.
-// Estimate relative contrast as d log T / d log x on the Jhk axis.
-// Squaring the deficit gives a smooth transition to unity gain.
-// The bias threshold and 3/2 exponent are empirical.
-const float SHADOW_CHROMA_BIAS_START = 0.25;
-
-float shadow_chroma_gain(float tone, float mapped, float slope) {
-    float relative = tone * slope / max(mapped, 1e-6);
-    float deficit = clamp(1.0 - relative, 0.0, 1.0);
-    float weight = smoothstep(SHADOW_CHROMA_BIAS_START, 1.0, contrast_bias)
-                 * min(chroma_correction_scaling, 1.0);
-    float gain = 1.0 - weight * deficit * deficit;
-    return gain * sqrt(gain);
-}
-
-float curve_chroma_gain(float tone, float mapped, float white) {
+// The slope follows the stabilized curve. The chroma limit is applied
+// to the ratio before scaling and attenuation, both monotone operations.
+float curve_chroma_gain(float tone) {
     if (contrast_bias == 0.0) return 1.0;
-    // Match the midtone gain at full slope and approach unity
-    // as the curve flattens.
-    float slope = curve_local_slope(tone);
-    float weight = smoothstep(0.0, 1.0, slope / curve_middle_slope());
-    float gain = curve_contrast_gain(weight);
-    if (contrast_bias > SHADOW_CHROMA_BIAS_START && tone < CURVE_MIDPOINT * white) {
-        gain *= shadow_chroma_gain(tone, mapped, slope);
-    }
-    return gain;
+    float weight = smoothstep(0.0, 1.0, curve_local_slope(tone) / curve_middle_slope());
+    return curve_contrast_gain(weight);
 }
 
-// Adapt the BT.2390 chroma ratio to Jhk. The base attenuation uses the smaller
-// tone divided by the larger one for both brightening and darkening.
+float ratio_gain(float ratio, float recovery) {
+    float scaled = mix(1.0, ratio, chroma_correction_scaling);
+    return chroma_correction_attenuation(scaled, chroma_correction_rate, recovery);
+}
+
+// Interpolate the two monotone envelopes separately. Taking the lesser
+// gain preserves monotonicity for any fixed recovery weight.
+float shadow_gain(float fraction, float recovery) {
+    const int last = shadow_limits.length() - 1;
+    float position = clamp(fraction, 0.0, 1.0) * float(last);
+    int i = min(int(position), last - 1);
+    vec2 ratios = mix(shadow_limits[i], shadow_limits[i + 1], position - float(i));
+    if (recovery == 0.0)
+        return ratio_gain(min(ratios.x, ratios.y), 0.0);
+    return min(ratio_gain(ratios.x, 0.0), ratio_gain(ratios.y, recovery));
+}
+
+// Adapt the BT.2390 chroma ratio to Jhk. Protect the darkening branch only.
 // [ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408)
-vec2 correct_chroma(
-    vec2 chroma, float input_tone, float mapped_tone, float contrast_gain, float protection
-) {
-    float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
-    // Scaling above one removes chroma at ratios up to 1 - 1 / scaling.
-    float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
-    // Only darkening qualifies for chroma recovery.
-    float attenuation = chroma_correction_attenuation(
-        ratio_scaled,
-        chroma_correction_rate,
-        input_tone > mapped_tone ? protection * chroma_recovery : 0.0
-    );
-    return chroma * contrast_gain * attenuation;
+vec2 correct_chroma(vec4 color, float mapped, float white) {
+    float tone = color.x;
+    float pivot = CURVE_MIDPOINT * white;
+    float recovery = color.w * chroma_recovery;
+    float gain;
+    if (contrast_bias > 0.0 && chroma_correction_scaling > 0.0 && tone < pivot) {
+        gain = shadow_gain(tone / pivot, recovery);
+    } else {
+        float ratio = min(tone, mapped) / max(max(tone, mapped), 1e-6);
+        gain = ratio_gain(ratio, tone > mapped ? recovery : 0.0);
+    }
+    return color.yz * curve_chroma_gain(tone) * gain;
 }
 
 // Shoulder width and signal floor are fractions of display white in tone units.
@@ -5179,10 +5273,7 @@ vec3 tone_mapping(vec4 tone_color, DisplayRange display) {
             mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight, display);
         }
     }
-    float contrast_gain = curve_chroma_gain(tone_color.x, mapped_tone, display.white);
-    vec2 desired_chroma = correct_chroma(
-        tone_color.yz, tone_color.x, mapped_tone, contrast_gain, tone_color.w
-    );
+    vec2 desired_chroma = correct_chroma(tone_color, mapped_tone, display.white);
     ReverseSlice slice = reverse_slice(mapped_tone, display);
     return recover_gamut_rgb(slice, desired_chroma);
 }
@@ -5205,6 +5296,7 @@ vec4 hook() {
 //!BIND PREVIEW_VECTORSCOPE
 //!BIND PREVIEW_HISTOGRAM
 //!BIND PREVIEW_METRICS
+//!BIND MAPPING
 //!WHEN preview_metering
 //!DESC metering (preview, composite overlay)
 
@@ -5551,12 +5643,11 @@ vec4 draw_histogram(vec2 px) {
 
 // ITU-R BT.2525-0 HLG reference for Fitzpatrick skin types 1 to 4.
 // Saturation is C / Cmax, where Cmax is the largest Jzazbz chroma
-// of the BT.2020 primaries at the 1000-nit HLG peak. H-K compensation
+// of the selected primaries at the 1000-nit HLG peak. H-K compensation
 // changes J only, so the scope uses the same a and b coordinates.
 // [ITU-R BT.2525-0](https://www.itu.int/pub/R-REP-BT.2525-2023)
 const vec2 BT2525_SKIN_HUE_RANGE = vec2(35.4, 70.6);
 const vec2 BT2525_SKIN_SATURATION_RANGE = vec2(0.085, 0.281);
-const float BT2525_HLG_MAX_PRIMARY_CHROMA = 0.34074623;
 
 float cross_2d(vec2 a, vec2 b) {
     return a.x * b.y - a.y * b.x;
@@ -5565,7 +5656,7 @@ float cross_2d(vec2 a, vec2 b) {
 bool profile_skin_reference(out vec2 hue_range, out vec2 radius_range) {
     hue_range = radians(BT2525_SKIN_HUE_RANGE);
     radius_range = BT2525_SKIN_SATURATION_RANGE *
-                   BT2525_HLG_MAX_PRIMARY_CHROMA /
+                   preview_primary_chroma /
                    VECTORSCOPE_CHROMA_RANGE;
     return true;
 }
