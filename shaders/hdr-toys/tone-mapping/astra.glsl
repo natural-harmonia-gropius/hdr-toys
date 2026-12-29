@@ -154,6 +154,12 @@
 //!MAXIMUM 1.0
 0.0
 
+//!PARAM chroma_recovery
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
 //!PARAM spatial_stable_level
 //!TYPE DEFINE
 //!MINIMUM 0
@@ -5237,7 +5243,7 @@ vec2 correct_chroma(
         ratio_safe,
         chroma_correction_rate,
         chroma_correction_threshold,
-        input_tone > mapped_tone ? protection : 0.0
+        input_tone > mapped_tone ? protection * chroma_recovery : 0.0
     );
     return chroma * contrast_gain * attenuation;
 }
