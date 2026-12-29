@@ -148,12 +148,6 @@
 //!MAXIMUM 5.0
 1.0
 
-//!PARAM chroma_correction_threshold
-//!TYPE float
-//!MINIMUM 0.0
-//!MAXIMUM 1.0
-0.0
-
 //!PARAM chroma_recovery
 //!TYPE float
 //!MINIMUM 0.0
@@ -5192,24 +5186,10 @@ float curve_local_slope(float x) {
     ));
 }
 
-float chroma_correction_attenuation(float x, float rate, float threshold, float protection) {
-    // Preserve the identity endpoint; threshold == 1 remains a hard switch.
-    if (x >= 1.0) {
-        return 1.0;
-    }
-    if (threshold >= 1.0) {
-        return 0.0;
-    }
-
-    float norm = clamp(
-        (x - threshold) / (1.0 - threshold),
-        0.0,
-        1.0
-    );
-    // For threshold < 1, flat endpoint slopes smooth the cutoff and the
-    // equal-lightness crossing.
-    // Rate accelerates fading from the smoothstep baseline.
-    float smooth_ratio = norm * norm * (3.0 - 2.0 * norm);
+float chroma_correction_attenuation(float x, float rate, float protection) {
+    // Smoothstep clamps the scaled ratio and keeps both endpoint slopes flat.
+    // Rate accelerates fading from this baseline.
+    float smooth_ratio = smoothstep(0.0, 1.0, x);
     float attenuation = pow(smooth_ratio, 1.0 + rate);
     // Relax only the rate-dependent loss. Fade protection back out under
     // extreme compression. Both endpoints and rate == 0 stay unchanged.
@@ -5237,12 +5217,11 @@ vec2 correct_chroma(
     vec2 chroma, float input_tone, float mapped_tone, float contrast_gain, float protection
 ) {
     float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
+    // Scaling above one removes chroma at ratios up to 1 - 1 / scaling.
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
-    float ratio_safe = max(ratio_scaled, 0.0);
     float attenuation = chroma_correction_attenuation(
-        ratio_safe,
+        ratio_scaled,
         chroma_correction_rate,
-        chroma_correction_threshold,
         input_tone > mapped_tone ? protection * chroma_recovery : 0.0
     );
     return chroma * contrast_gain * attenuation;
