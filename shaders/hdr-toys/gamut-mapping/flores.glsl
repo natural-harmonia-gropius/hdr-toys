@@ -82,6 +82,7 @@
 //!VAR mat3 flores_source_xyz
 //!VAR mat3 flores_target_xyz
 //!VAR vec3 flores_white_xyz
+//!VAR vec3 flores_extent
 //!VAR float flores_input_scale
 //!STORAGE
 
@@ -226,6 +227,10 @@ void prepare_transform() {
     vec3 gray = 1.0 + from_xyz * delta;
     // Use (R - G, B - G, G) so neutral inputs depend on the gray axis alone.
     flores_rgb_axes = mat3(m[0], m[2], gray);
+
+    // Support of the transformed unit cube along each positive target
+    // axis. A face reached from a wider interval needs a wider soft knee.
+    flores_extent = max(m[0], 0.0) + max(m[1], 0.0) + max(m[2], 0.0);
 }
 
 void hook() { prepare_transform(); }
@@ -452,21 +457,15 @@ void local_axes(vec3 rgb, View view, out vec3 light, out vec3 hue) {
     hue = basis * p.hueNormal;
 }
 
-// Different lower knee widths preserve hue differences when two channels
-// approach display black together.
-const float LOW_RED = 0.032;
-const float LOW_GREEN = 0.022;
-const float LOW_BLUE = 0.021;
+// Width is relative to the reachable channel extent in the target basis.
+const float LOW_WIDTH = 0.02;
 const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
 const float SHADOW_SIGNAL_WEIGHT = 0.01;
-const float J_WEIGHT = 1.25;
-const float HUE_WEIGHT = 1.20;
-const float HUE_GAIN = 4.0;
-const float HUE_SCALE = 0.625;
-const float BLUE_WEIGHT = 0.25;
+// Dimensionless limits shared by all profiles and viewing conditions.
+const float HUE_PRIORITY = 4.5;
 const float REGULARIZATION = 0.025;
 const float RELAXATION = 0.65;
 const int ITERATIONS = 6;
@@ -481,7 +480,7 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = display_black() + min(d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE), knee_limit());
+    low = display_black() + min((d * LOW_WIDTH) * flores_extent, knee_limit());
     high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
     return fit(raw, low, high);
 }
@@ -491,13 +490,16 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
     mat3 grad;
     vec2 tangent = vec2(-target.z, target.y) / max(length(target.yz), 1e-9);
 
-    // Near a primary, two lower knees can compress distinct hues onto one
-    // gamut edge. The hue penalty extends farther along the blue axis to
-    // protect saturated blues. The first fit sets it for all six iterations.
-    const vec3 metric = HUE_SCALE * vec3(1.0, 1.0, BLUE_WEIGHT);
-    float radius2 = dot(first * first, metric);
+    // Each primary contributes Y_i (1 - Y_i) to the luminance-weighted
+    // variance of a unit impulse. Normalize the mean to one half. This
+    // keeps the hue penalty active farther along low-luminance primaries.
+    vec3 luma = flores_target_xyz[1] / dot(flores_target_xyz[1], vec3(1.0));
+    vec3 variance = luma * (1.0 - luma);
+    float radius2 = 1.5 * dot(first * first, variance) / max(dot(variance, vec3(1.0)), 1e-12);
     float spare = max(1.0 - radius2, 0.0);
-    float hue_weight = HUE_WEIGHT + HUE_GAIN * spare * spare;
+    float j_weight = 1.0;
+    float hue_weight = 1.0;
+    float regularization = REGULARIZATION;
 
     // Damped diagonal Gauss-Newton steps give extra weight to lightness and
     // hue errors. Anchoring each proposal to the unbounded target RGB helps
@@ -505,11 +507,25 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
     for (int i = 0; i < ITERATIONS; ++i) {
         vec3 error = target - evaluate_target(y, view, grad);
         vec3 hue = tangent.x * grad[1] + tangent.y * grad[2];
-        vec3 force = J_WEIGHT * error.x * grad[0] + error.y * grad[1] + error.z * grad[2]
+        if (i == 0) {
+            // Measure the local metric at the first feasible point. The
+            // squared gradient fractions are independent of RGB ordering.
+            float light = dot(grad[0], grad[0]);
+            float total = max(light + dot(grad[1], grad[1]) + dot(grad[2], grad[2]), 1e-20);
+            float angular = dot(hue, hue) / total;
+            j_weight = 1.0 + (1.0 - light / total) / 3.0;
+            hue_weight = 1.0 + 0.25 * (1.0 - angular) + (HUE_PRIORITY - angular) * spare * spare;
+            // Geometric over arithmetic mean of squared singular values,
+            // cubed. As the metric loses rank, strengthen the RGB anchor.
+            float volume = determinant(grad * inversesqrt(total));
+            float isotropy = clamp(27.0 * volume * volume, 0.0, 1.0);
+            regularization *= 1.0 - 0.5 * isotropy;
+        }
+        vec3 force = j_weight * error.x * grad[0] + error.y * grad[1] + error.z * grad[2]
                    + (hue_weight - 1.0) * dot(tangent, error.yz) * hue;
-        vec3 diag = J_WEIGHT * grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]
+        vec3 diag = j_weight * grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]
                   + (hue_weight - 1.0) * hue * hue;
-        float anchor = REGULARIZATION * dot(diag, vec3(1.0 / 3.0));
+        float anchor = regularization * dot(diag, vec3(1.0 / 3.0));
         vec3 proposal = y + (force + anchor * (raw - y)) / (diag + anchor);
         y = mix(y, fit(proposal, low, high), RELAXATION);
     }
@@ -670,21 +686,15 @@ vec3 fit_gray(vec3 raw, vec3 first, float high) {
     return mix(first, 1.0 - gap, greaterThan(t, vec3(0.0)));
 }
 
-// Different lower knee widths preserve hue differences when two channels
-// approach display black together.
-const float LOW_RED = 0.032;
-const float LOW_GREEN = 0.022;
-const float LOW_BLUE = 0.021;
+// Width is relative to the reachable channel extent in the target basis.
+const float LOW_WIDTH = 0.02;
 const float HIGH_WIDTH = 0.044;
 const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
 const float SHADOW_SIGNAL_WEIGHT = 0.01;
-const float J_WEIGHT = 1.25;
-const float HUE_WEIGHT = 1.20;
-const float HUE_GAIN = 4.0;
-const float HUE_SCALE = 0.625;
-const float BLUE_WEIGHT = 0.25;
+// Dimensionless limits shared by all profiles and viewing conditions.
+const float HUE_PRIORITY = 4.5;
 const float REGULARIZATION = 0.025;
 const float RELAXATION = 0.65;
 const int ITERATIONS = 6;
@@ -699,7 +709,7 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 }
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
-    low = display_black() + min(d * vec3(LOW_RED, LOW_GREEN, LOW_BLUE), knee_limit());
+    low = display_black() + min((d * LOW_WIDTH) * flores_extent, knee_limit());
     high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
     return fit(raw, low, high);
 }
