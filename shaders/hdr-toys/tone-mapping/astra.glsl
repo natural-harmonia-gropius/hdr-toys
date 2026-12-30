@@ -619,7 +619,7 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!WIDTH 1024
 //!HEIGHT 1
 //!COMPUTE 1024 1 256 1
-//!DESC tone mapping (astra, metering, initialize)
+//!DESC tone mapping (astra, metering, active region detection)
 
 // Detect borders before smoothing blurs them into the picture. Metering
 // and the preview histogram use the same active zones.
