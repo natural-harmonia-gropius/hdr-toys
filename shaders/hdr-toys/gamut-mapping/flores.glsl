@@ -464,6 +464,7 @@ const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
 const float SHADOW_SIGNAL_WEIGHT = 0.01;
+const float SHADOW_LIGHTNESS = 1.25;
 // Dimensionless limits shared by all profiles and viewing conditions.
 const float HUE_PRIORITY = 4.5;
 const float REGULARIZATION = 0.025;
@@ -481,7 +482,13 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
     low = display_black() + min((d * LOW_WIDTH) * flores_extent, knee_limit());
-    high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
+    // Squared distance to white is one at a secondary and two at a
+    // primary. Start rolling off saturated primaries earlier, with no
+    // change in width or slope at the secondary boundary.
+    float room2 = room * room;
+    float primary = max(room2 - 1.0, 0.0);
+    float width = HIGH_WIDTH * room * max(3.0 - room2, 0.0);
+    high = min(width * (1.0 + primary * primary), knee_limit());
     return fit(raw, low, high);
 }
 
@@ -506,7 +513,7 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
     float floor_share = min(display_black() / level, 1.0);
     vec3 spread = first - first.gbr;
     float contrast = 0.5 * dot(spread, spread) / max(level * dot(first, vec3(1.0)), 1e-20);
-    float shadow = floor_share * (1.0 - floor_share) * contrast;
+    float shadow = SHADOW_LIGHTNESS * floor_share * (1.0 - floor_share) * contrast;
 
     float j_weight = 1.0;
     float hue_weight = 1.0;
@@ -704,6 +711,7 @@ const float WHITE_RADIUS = 0.12;
 const float WHITE_ROLLOFF = 7.0;
 const float WHITE_FADE = 0.04;
 const float SHADOW_SIGNAL_WEIGHT = 0.01;
+const float SHADOW_LIGHTNESS = 1.25;
 // Dimensionless limits shared by all profiles and viewing conditions.
 const float HUE_PRIORITY = 4.5;
 const float REGULARIZATION = 0.025;
@@ -721,7 +729,13 @@ vec3 fit(vec3 rgb, vec3 low, float high) {
 
 vec3 initial_fit(vec3 raw, float d, float room, out vec3 low, out float high) {
     low = display_black() + min((d * LOW_WIDTH) * flores_extent, knee_limit());
-    high = min(HIGH_WIDTH * room * max(3.0 - room * room, 0.0), knee_limit());
+    // Squared distance to white is one at a secondary and two at a
+    // primary. Start rolling off saturated primaries earlier, with no
+    // change in width or slope at the secondary boundary.
+    float room2 = room * room;
+    float primary = max(room2 - 1.0, 0.0);
+    float width = HIGH_WIDTH * room * max(3.0 - room2, 0.0);
+    high = min(width * (1.0 + primary * primary), knee_limit());
     return fit(raw, low, high);
 }
 
