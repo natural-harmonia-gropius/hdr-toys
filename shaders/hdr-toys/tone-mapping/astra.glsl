@@ -391,7 +391,7 @@ void hook() {
 //!WIDTH HOOKED.w HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
 //!HEIGHT HOOKED.h HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
 //!WHEN enable_metering 0 > max_pq_y 0 > ! scene_max_r 0 > scene_max_g 0 > + scene_max_b 0 > + ! * force_metering + * preview_metering +
-//!DESC metering (intensity map)
+//!DESC tone mapping (astra, metering, intensity map)
 
 // The output condition in WHEN matches measured_metering_enabled().
 // Preview can request the map independently.
@@ -488,7 +488,7 @@ vec4 hook() {
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
 //!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * + HOOKED.w 1025 < HOOKED.h 1025 < + HOOKED.w 2 % + HOOKED.h 2 % + *
-//!DESC metering (spatial stabilization, halve 1)
+//!DESC tone mapping (astra, metering, spatial stabilization, halve 1)
 
 // Skip this pass if the first pass halves both axes. Otherwise, halve each axis
 // that exceeds its limit (1024x576 in landscape, 576x1024 in portrait).
@@ -502,7 +502,7 @@ vec4 hook() { return METERING_tex(METERING_pos); }
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
 //!WHEN HOOKED.w 2048 > HOOKED.h 2048 > + HOOKED.w 1152 > HOOKED.h 1152 > * +
-//!DESC metering (spatial stabilization, halve 2)
+//!DESC tone mapping (astra, metering, spatial stabilization, halve 2)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
@@ -513,7 +513,7 @@ vec4 hook() { return METERING_tex(METERING_pos); }
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
 //!WHEN HOOKED.w 4096 > HOOKED.h 4096 > + HOOKED.w 2304 > HOOKED.h 2304 > * +
-//!DESC metering (spatial stabilization, halve 3)
+//!DESC tone mapping (astra, metering, spatial stabilization, halve 3)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
@@ -524,7 +524,7 @@ vec4 hook() { return METERING_tex(METERING_pos); }
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
 //!WHEN HOOKED.w 8192 > HOOKED.h 8192 > + HOOKED.w 4608 > HOOKED.h 4608 > * +
-//!DESC metering (spatial stabilization, halve 4)
+//!DESC tone mapping (astra, metering, spatial stabilization, halve 4)
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
@@ -534,7 +534,7 @@ vec4 hook() { return METERING_tex(METERING_pos); }
 //!COMPONENTS 2
 //!WIDTH 512
 //!HEIGHT 288
-//!DESC metering (spatial stabilization, downscaling)
+//!DESC tone mapping (astra, metering, spatial stabilization, downscaling)
 
 vec2 metering_source_position(vec2 position, bool portrait) {
     // Rotate portrait analysis clockwise into the landscape metering layout.
@@ -619,7 +619,7 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!WIDTH 1024
 //!HEIGHT 1
 //!COMPUTE 1024 1 256 1
-//!DESC metering (initialize)
+//!DESC tone mapping (astra, metering, initialize)
 
 // Detect borders before smoothing blurs them into the picture. Metering
 // and the preview histogram use the same active zones.
@@ -1052,7 +1052,7 @@ void hook() {
 //!HEIGHT METERING.h
 //!WHEN spatial_stable_level 0 >
 //!COMPUTE 16 16 16 16
-//!DESC metering (spatial stabilization)
+//!DESC tone mapping (astra, metering, spatial stabilization)
 
 // Each 16x16 workgroup loads a tile with a clamped halo. The horizontal
 // pass stays in shared FP32 memory for the vertical pass.
@@ -1147,7 +1147,7 @@ void hook() {
 //!WIDTH METERING.w
 //!HEIGHT METERING.h
 //!COMPUTE 32 32 16 16
-//!DESC metering (collect measurements)
+//!DESC tone mapping (astra, metering, collect measurements)
 
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
@@ -1476,7 +1476,7 @@ void hook() {
 //!WIDTH 256
 //!HEIGHT 1
 //!COMPUTE 256 1 256 1
-//!DESC metering (statistics reduction)
+//!DESC tone mapping (astra, metering, statistics reduction)
 
 // Nominal PQ step for metering thresholds.
 const float JND = 1.0 / 720.0;
@@ -1884,7 +1884,7 @@ void hook() { reduce_metering_statistics(); }
 //!HEIGHT 1
 //!COMPUTE 32 1 32 1
 //!WHEN temporal_stable_duration 0 > temporal_stable_scene_change preview_metering + *
-//!DESC metering (scene adaptation)
+//!DESC tone mapping (astra, metering, scene adaptation)
 
 // Bayesian online changepoint detection with diffusion score matching (DSM).
 // Each new hypothesis places the cut just before the current observation.
@@ -2401,7 +2401,7 @@ void hook() {
 //!WIDTH 1
 //!HEIGHT 1
 //!COMPUTE 1 1
-//!DESC metering (metadata)
+//!DESC tone mapping (astra, metering, metadata)
 
 // The metadata pass resolves metering inputs, exposure and curve anchors once
 // per draw. All curve samples share the same timing and blend weights.
@@ -4145,7 +4145,7 @@ void hook() {
 //!HEIGHT 1
 //!COMPUTE 1 1 128 1
 //!WHEN preview_metering
-//!DESC metering (preview, reset scopes)
+//!DESC tone mapping (astra, metering, preview, reset scopes)
 
 // One invocation clears each vectorscope bin. The first 64
 // invocations also clear the histogram.
@@ -4171,7 +4171,7 @@ void hook() {
 //!HEIGHT 144
 //!COMPUTE 16 16 16 16
 //!WHEN preview_metering
-//!DESC metering (preview, collect scope samples)
+//!DESC tone mapping (astra, metering, preview, collect scope samples)
 
 // The vectorscope plots unexposed chroma from the full frame. Samples
 // outside the plotted range accumulate in the edge bins.
@@ -4431,7 +4431,7 @@ void hook() {
 //!HEIGHT 1
 //!COMPUTE 256 1 256 1
 //!WHEN preview_metering
-//!DESC metering (preview, prepare overlay)
+//!DESC tone mapping (astra, metering, preview, prepare overlay)
 
 // The histogram uses 64 logarithmic bar heights. The neutral tone
 // curve uses one sample per plot column.
@@ -5299,7 +5299,7 @@ vec4 hook() {
 //!BIND PREVIEW_METRICS
 //!BIND MAPPING
 //!WHEN preview_metering
-//!DESC metering (preview, composite overlay)
+//!DESC tone mapping (astra, metering, preview, composite overlay)
 
 // Nominal PQ step for the preview highlight and zone thresholds.
 const float JND = 1.0 / 720.0;
