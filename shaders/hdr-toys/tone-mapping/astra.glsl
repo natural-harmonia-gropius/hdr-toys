@@ -203,7 +203,7 @@
 //!STORAGE
 
 //!BUFFER METERED
-//!VAR uint metered_max_rgb
+//!VAR float metered_max_rgb
 //!VAR uint metered_max_i
 //!VAR uint metered_min_i
 //!VAR uint metered_avg_i
@@ -225,8 +225,9 @@
 //!VAR uint metered_region_pending
 //!STORAGE
 
-//!BUFFER METERING_HISTOGRAM
-//!VAR uint metered_histogram[1024]
+//!BUFFER METERING_ACCUMULATORS
+//!VAR uint accumulated_histogram[1024]
+//!VAR uint accumulated_max_rgb
 //!STORAGE
 
 //!BUFFER REGION_HISTORY
@@ -613,12 +614,11 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!BIND METERING
 //!BIND HOOKED
 //!BIND REGION_HISTORY
-//!BIND METERING_HISTOGRAM
 //!BIND METERED
 //!SAVE EMPTY
-//!WIDTH 1024
+//!WIDTH 256
 //!HEIGHT 1
-//!COMPUTE 1024 1 256 1
+//!COMPUTE 256 1 256 1
 //!DESC tone mapping (astra, metering, active region detection)
 
 // Detect borders before smoothing blurs them into the picture. Metering
@@ -1029,18 +1029,12 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
 
 void hook() {
     uint lane = gl_LocalInvocationIndex;
-    const uint bins_per_lane = uint(metered_histogram.length()) / gl_WorkGroupSize.x;
-    uint first = lane * bins_per_lane;
-    for (uint offset = 0u; offset < bins_per_lane; ++offset) {
-        metered_histogram[first + offset] = 0u;
-    }
     measure_borders(lane);
     if (lane == 0u) {
         BorderObservation candidate = read_border_observation();
         bool for_output = measured_metering_enabled();
         publish_metering_policy(for_output);
         update_active_region(read_frame_context(), uvec2(HOOKED_size), candidate, uint(for_output));
-        metered_max_rgb = 0u;
     }
 }
 
@@ -1141,13 +1135,34 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND METERING
-//!BIND METERING_HISTOGRAM
+//!BIND METERING_ACCUMULATORS
+//!SAVE EMPTY
+//!WIDTH 256
+//!HEIGHT 1
+//!COMPUTE 256 1 256 1
+//!DESC tone mapping (astra, metering, accumulator initialization)
+
+// All zones share these atomics. Clear them in a separate dispatch
+// before any collection workgroup can merge its local measurements.
+void hook() {
+    uint tid = gl_LocalInvocationIndex;
+    for (uint bin = tid; bin < uint(accumulated_histogram.length()); bin += gl_WorkGroupSize.x) {
+        accumulated_histogram[bin] = 0u;
+    }
+    if (tid == 0u) {
+        accumulated_max_rgb = 0u;
+    }
+}
+
+//!HOOK OUTPUT
+//!BIND METERING
+//!BIND METERING_ACCUMULATORS
 //!BIND METERED
 //!SAVE EMPTY
 //!WIDTH METERING.w
 //!HEIGHT METERING.h
 //!COMPUTE 32 32 16 16
-//!DESC tone mapping (astra, metering, collect measurements)
+//!DESC tone mapping (astra, metering, measurement collection)
 
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
@@ -1202,7 +1217,7 @@ void fetch_metering_quad(
     maxima = vec4(sample0.y, sample1.y, sample2.y, sample3.y);
 }
 
-void clear_workgroup_histogram(uint tid) {
+void clear_workgroup_accumulators(uint tid) {
     for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         shistogram[tid + offset] = 0u;
     }
@@ -1244,12 +1259,15 @@ void accumulate_workgroup_peak(vec4 maxima) {
     );
 }
 
-void merge_workgroup_histogram(uint tid) {
+void merge_workgroup_accumulators(uint tid) {
+    if (tid == 0u) {
+        atomicMax(accumulated_max_rgb, smax_rgb);
+    }
     for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         uint bin = tid + offset;
         uint count = shistogram[bin];
         if (count > 0u) {
-            atomicAdd(metered_histogram[bin], count);
+            atomicAdd(accumulated_histogram[bin], count);
         }
     }
 }
@@ -1435,7 +1453,7 @@ void hook() {
     vec4 intensities;
     vec4 maxima;
     fetch_metering_quad(position, intensities, maxima);
-    clear_workgroup_histogram(tid);
+    clear_workgroup_accumulators(tid);
     clear_zone_histogram(tid);
     barrier();
 
@@ -1456,10 +1474,7 @@ void hook() {
     barrier();
 
     if (keep_zone) {
-        if (tid == 0u) {
-            atomicMax(metered_max_rgb, smax_rgb);
-        }
-        merge_workgroup_histogram(tid);
+        merge_workgroup_accumulators(tid);
     }
     // Excluded zones still participate in the scan barriers.
     if (collect_matrix) {
@@ -1470,7 +1485,7 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND METERING
-//!BIND METERING_HISTOGRAM
+//!BIND METERING_ACCUMULATORS
 //!BIND METERED
 //!SAVE EMPTY
 //!WIDTH 256
@@ -1546,10 +1561,10 @@ float metering_bin_center_pq(uint bin) {
 
 uvec4 load_histogram_block(uint first) {
     return uvec4(
-        metered_histogram[first],
-        metered_histogram[first + 1u],
-        metered_histogram[first + 2u],
-        metered_histogram[first + 3u]
+        accumulated_histogram[first],
+        accumulated_histogram[first + 1u],
+        accumulated_histogram[first + 2u],
+        accumulated_histogram[first + 3u]
     );
 }
 
@@ -1777,11 +1792,12 @@ uint percentile_target(uint sample_count, float percentile) {
     return max(uint(ceil(float(sample_count) * percentile)), 1u);
 }
 
-void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
+void publish_global_statistics(uint tid, uint first, uvec4 counts) {
     uint cumulative_before = tid == 0u ? 0u : histogram_scan[0][tid - 1u];
     uint cumulative = histogram_scan[0][tid];
     uint total = histogram_scan[0][METERING_REDUCTION_SIZE - 1u];
     if (tid == 0u) {
+        metered_max_rgb = uintBitsToFloat(accumulated_max_rgb);
         metered_histogram_count = total;
     }
     uint x = cumulative_before + counts.x;
@@ -1863,7 +1879,7 @@ void reduce_metering_statistics() {
     uvec4 counts = load_histogram_block(first);
 
     reduce_histogram_average(tid, first, counts);
-    publish_histogram_statistics(tid, first, counts);
+    publish_global_statistics(tid, first, counts);
     if (matrix_collection_requested()) {
         refine_average_with_matrix(tid);
     } else if (tid == 0u) {
@@ -2628,7 +2644,7 @@ Metric metadata_average() {
 MeteringRange read_measured_range() {
     return MeteringRange(
         Metric(to_float(metered_max_i), SOURCE_MEASURED),
-        Metric(uintBitsToFloat(metered_max_rgb), SOURCE_MEASURED),
+        Metric(metered_max_rgb, SOURCE_MEASURED),
         Metric(to_float(metered_min_i), SOURCE_MEASURED)
     );
 }
