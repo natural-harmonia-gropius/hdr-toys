@@ -3915,9 +3915,10 @@ const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
 const int CURVE_ROW = REVERSE_LUT_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
 const int CURVE_SIZE = 1024;
 
-// The signed shaper allocates more samples near neutral.
-// Each chroma ratio has its own limit.
-const float CHROMA_RATIO_SCALE = 0.25;
+// Keep a denser grid near neutral, but place the shaper's half point
+// at a chroma component equal to lightness (before normalizing by qmax).
+// A tighter grid at zero leaves too few cells near saturated blue.
+const float CHROMA_RATIO_SCALE = 1.0;
 const float CHROMA_X_LIMIT = 2.5;
 const float CHROMA_Y_LIMIT = 3.0;
 
@@ -4859,7 +4860,7 @@ const int FORWARD_LUT = 0;
 const int REVERSE_LUT = 1;
 
 // The chroma scale and limits match the reverse LUT generator.
-const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_RATIO_SCALE = 1.0;
 const float CHROMA_X_LIMIT = 2.5;
 const float CHROMA_Y_LIMIT = 3.0;
 
