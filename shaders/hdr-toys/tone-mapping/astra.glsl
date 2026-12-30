@@ -231,8 +231,17 @@
 //!VAR uint accumulated_max_rgb
 //!STORAGE
 
-//!BUFFER REGION_HISTORY
+//!BUFFER HISTORY_STATE
 //!VAR uint region_valid
+//!VAR uint region_map_ready
+//!VAR uint dsm_valid
+//!VAR uint scene_observation_valid
+//!VAR uint exposure_temporal_valid
+//!VAR uint curve_temporal_valid
+//!STORAGE
+000000000000000000000000000000000000000000000000
+
+//!BUFFER REGION_HISTORY
 //!VAR uint region_for_output
 //!VAR uint region_width
 //!VAR uint region_height
@@ -242,9 +251,7 @@
 //!VAR float region_interval
 //!VAR vec4 region_since
 //!VAR vec4 region_reference
-//!VAR uint region_map_ready
 //!STORAGE
-0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
@@ -253,7 +260,6 @@
 //!VAR vec4 dsm_information[64]
 //!VAR uint dsm_bank
 //!VAR uint dsm_count
-//!VAR uint dsm_valid
 //!VAR uint dsm_matrix_observed
 //!VAR uint dsm_spatial_level
 //!VAR uint dsm_last_pts
@@ -265,7 +271,6 @@
 //!VAR float scene_fast_strength
 //!VAR float scene_change_log_bayes
 //!VAR uint scene_observation_pts
-//!VAR uint scene_observation_valid
 //!VAR uint scene_hard_cut
 //!VAR float scene_confirmed_probability
 //!VAR float scene_boundary_age
@@ -276,11 +281,9 @@
 //!VAR float exposure_temporal_ev
 //!VAR float exposure_temporal_variance
 //!VAR uint exposure_temporal_pts
-//!VAR uint exposure_temporal_valid
 //!VAR float exposure_protection_phase
 //!VAR float exposure_previous_target
 //!VAR uint curve_temporal_pts
-//!VAR uint curve_temporal_valid
 //!VAR vec4 previous_exposure_controls
 //!VAR uvec4 previous_metering_controls
 //!VAR vec2 previous_temporal_controls
@@ -614,6 +617,7 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 //!HOOK OUTPUT
 //!BIND METERING
 //!BIND HOOKED
+//!BIND HISTORY_STATE
 //!BIND REGION_HISTORY
 //!BIND METERED
 //!SAVE EMPTY
@@ -985,7 +989,8 @@ uvec4 resolve_active_margins(
 }
 
 void update_active_region(FrameContext frame, uvec2 size, BorderObservation candidate, uint role) {
-    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, REGION_MAX_GAP);
+    bool valid = region_valid > 0u;
+    TemporalStep step = evaluate_temporal_step(frame, valid, valid ? region_pts : 0.0, REGION_MAX_GAP);
     bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
     uint packed_candidate = pack_margins(candidate.margin);
     bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
@@ -1004,14 +1009,19 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
     }
     // A subtitle on one edge must not restart confirmation on the others.
     uint previous = history_restarted ? 0u : region_accepted;
-    bvec4 changed = notEqual(candidate.margin, unpack_margins(region_candidate));
-    vec4 since = history_restarted ? vec4(frame.pts) : mix(region_since, vec4(frame.pts), changed);
+    vec4 since = vec4(frame.pts);
+    vec4 reference = vec4(0.0);
+    if (!history_restarted) {
+        bvec4 changed = notEqual(candidate.margin, unpack_margins(region_candidate));
+        since = mix(region_since, since, changed);
+        reference = region_reference;
+    }
     uvec4 accepted = resolve_active_margins(
-        candidate, unpack_margins(previous), region_reference, vec4(frame.pts) - since
+        candidate, unpack_margins(previous), reference, vec4(frame.pts) - since
     );
     region_since = since;
     region_candidate = packed_candidate;
-    region_reference = mix(region_reference, candidate.reference, notEqual(candidate.margin, uvec4(0u)));
+    region_reference = mix(reference, candidate.reference, notEqual(candidate.margin, uvec4(0u)));
     region_accepted = pack_margins(accepted);
     // A history reset or a change in accepted margins restarts
     // the scene model. A pending border can mimic a cut, so scene
@@ -1894,6 +1904,7 @@ void hook() { reduce_metering_statistics(); }
 //!HOOK OUTPUT
 //!BIND METERING
 //!BIND METERED
+//!BIND HISTORY_STATE
 //!BIND SCENE_DSM
 //!BIND SCENE_RESPONSE
 //!SAVE EMPTY
@@ -2006,17 +2017,6 @@ float dsm_log_add_exp(float a, float b) {
     return largest + log(exp(a - largest) + exp(b - largest));
 }
 
-void dsm_clear_response(FrameContext frame) {
-    scene_fast_strength = 0.0;
-    scene_change_log_bayes = 0.0;
-    scene_hard_cut = 0u;
-    scene_confirmed_probability = 0.0;
-    scene_boundary_age = 0.0;
-    scene_boundary_confidence = 0.0;
-    scene_observation_valid = 0u;
-    scene_observation_pts = floatBitsToUint(frame.pts);
-}
-
 // Vector comparisons avoid nested branches and repeated buffer
 // loads in the D3D11 translation.
 bool dsm_valid_pq(float value) {
@@ -2117,26 +2117,29 @@ float dsm_log_cut_prior(float elapsed) {
 
 void dsm_prepare(FrameContext frame) {
     dsm_bad_history = 0u;
-    bool compatible = dsm_model_matches();
+    bool compatible = dsm_valid > 0u && dsm_model_matches();
     if (!frame.valid_pts || !dsm_observation_available()) {
-        // A missing sample clears the response. Keep the posterior only
-        // if the PTS is valid and the model still matches.
+        // A pending border can invalidate the observation while preserving
+        // the posterior. Only reuse it if the PTS and model still match.
         bool discard_history = !frame.valid_pts || !compatible;
         dsm_operation = discard_history ? HISTORY_INVALIDATE : HISTORY_HOLD;
         if (discard_history) dsm_valid = 0u;
-        dsm_clear_response(frame);
+        scene_observation_valid = 0u;
         return;
     }
-    TemporalStep step = evaluate_temporal_step(
-        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP
-    );
     dsm_z = dsm_observation();
-    dsm_operation = dsm_history_action(
-        step, all(equal(dsm_z, dsm_last_observation)), dsm_posterior_valid()
-    );
-    if (!dsm_updating()) return;
+    dsm_operation = HISTORY_RESET;
+    if (compatible) {
+        TemporalStep step = evaluate_temporal_step(
+            frame, true, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP
+        );
+        dsm_operation = dsm_history_action(
+            step, all(equal(dsm_z, dsm_last_observation)), dsm_posterior_valid()
+        );
+        if (!dsm_updating()) return;
+        dsm_dt = step.elapsed;
+    }
 
-    dsm_dt = step.elapsed;
     bool reset = dsm_operation == HISTORY_RESET;
     dsm_old_count = reset ? 0u : dsm_count;
     dsm_read_bank = reset ? 0u : dsm_bank;
@@ -2406,9 +2409,9 @@ void hook() {
 }
 
 //!HOOK OUTPUT
+//!BIND HISTORY_STATE
 //!BIND REGION_HISTORY
 //!BIND METERED
-//!BIND SCENE_DSM
 //!BIND SCENE_RESPONSE
 //!BIND OUTPUT_TEMPORAL
 //!BIND METADATA
@@ -2924,19 +2927,9 @@ struct ExposureDecision {
     float protection_weight;
 };
 
-void dsm_clear_response(FrameContext frame) {
-    scene_fast_strength = 0.0;
-    scene_change_log_bayes = 0.0;
-    scene_hard_cut = 0u;
-    scene_confirmed_probability = 0.0;
-    scene_boundary_age = 0.0;
-    scene_boundary_confidence = 0.0;
-    scene_observation_valid = 0u;
-    scene_observation_pts = floatBitsToUint(frame.pts);
-}
-
-// The map starts unavailable. A preview-only map can feed the scopes
-// while the output uses metadata.
+// HISTORY_STATE starts with six zeroed uints. History buffers need no
+// initial contents because each reader checks the corresponding flag.
+// A preview-only map can feed the scopes while the output uses metadata.
 struct ObservationAvailability {
     bool map_ready;
     bool for_output;
@@ -2987,8 +2980,11 @@ uint output_history_action(
 }
 
 ExposureHistory read_exposure_history() {
+    if (exposure_temporal_valid == 0u) {
+        return ExposureHistory(false, 0.0, 0.0, EXPOSURE_INITIAL_VARIANCE, 0.0, 0.0);
+    }
     return ExposureHistory(
-        exposure_temporal_valid > 0u, uintBitsToFloat(exposure_temporal_pts),
+        true, uintBitsToFloat(exposure_temporal_pts),
         exposure_temporal_ev, exposure_temporal_variance, exposure_previous_target,
         exposure_protection_phase
     );
@@ -3251,21 +3247,26 @@ struct HistoryInvalidation {
 // A curve edit preserves exposure history. A skipped measurement
 // invalidates the corresponding region or scene history.
 HistoryInvalidation history_invalidation(
-    ControlChanges changes, ObservationAvailability available
+    ControlSnapshot controls, ObservationAvailability available
 ) {
-    bool exposure = changes.metering || changes.exposure || changes.temporal;
-    bool curve = exposure || changes.compensation || changes.curve || changes.display;
-    return HistoryInvalidation(!available.map_ready, !available.scene, exposure, curve);
+    HistoryInvalidation reset = HistoryInvalidation(!available.map_ready, !available.scene, true, true);
+    // A control snapshot exists whenever either output history can be reused.
+    if (exposure_temporal_valid > 0u || curve_temporal_valid > 0u) {
+        ControlChanges changes = compare_controls(read_previous_controls(), controls);
+        reset.exposure = changes.metering || changes.exposure || changes.temporal;
+        reset.curve = reset.exposure || changes.compensation || changes.curve || changes.display;
+    }
+    return reset;
 }
 
 // This pass runs on every draw. Consume the ready flag so a skipped
 // metering pass cannot expose stale measurements.
-void retire_observation(FrameContext frame, HistoryInvalidation reset) {
+void retire_observation(HistoryInvalidation reset) {
     region_map_ready = 0u;
     if (reset.region) region_valid = 0u;
     if (reset.scene) {
         dsm_valid = 0u;
-        dsm_clear_response(frame);
+        scene_observation_valid = 0u;
     }
 }
 
@@ -3320,15 +3321,14 @@ CurvePolicy update_curve_history(
     FrameContext frame, ExposedPQRange range, bool direct, bool reset,
     float protection, OutputSceneResponse scene
 ) {
-    TemporalStep step = evaluate_temporal_step(
-        frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
-        temporal_stable_duration
-    );
+    bool valid = !reset && curve_temporal_valid > 0u;
+    float previous = valid ? uintBitsToFloat(curve_temporal_pts) : 0.0;
+    TemporalStep step = evaluate_temporal_step(frame, valid, previous, temporal_stable_duration);
     if (step.event == TIME_ADVANCE) {
         step.elapsed = min(step.elapsed + curve_deferred_time, temporal_stable_duration);
     }
     vec2 endpoints = vec2(range.black, range.peak_rgb);
-    bool same_input = all(equal(endpoints, curve_temporal_endpoints));
+    bool same_input = step.event == TIME_REPEAT && all(equal(endpoints, curve_temporal_endpoints));
     CurvePolicy policy = curve_policy(step, same_input, direct, protection, scene);
     commit_curve_history(frame, endpoints, policy, reset);
     return policy;
@@ -3513,10 +3513,9 @@ void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
 void update_metering_metadata() {
     FrameContext frame = read_frame_context();
     ControlSnapshot controls = read_controls();
-    ControlChanges changes = compare_controls(read_previous_controls(), controls);
     ObservationAvailability available = read_observation_availability();
-    HistoryInvalidation reset = history_invalidation(changes, available);
-    retire_observation(frame, reset);
+    HistoryInvalidation reset = history_invalidation(controls, available);
+    retire_observation(reset);
 
     OutputSceneResponse scene = read_output_scene_response(frame, available.for_output);
     ResolvedMetering metrics = resolve_metering_metrics(available.for_output);
@@ -5310,6 +5309,7 @@ vec4 hook() {
 //!BIND HOOKED
 //!BIND METERING
 //!BIND METERED
+//!BIND HISTORY_STATE
 //!BIND SCENE_RESPONSE
 //!BIND PREVIEW_VECTORSCOPE
 //!BIND PREVIEW_HISTOGRAM
@@ -5569,7 +5569,7 @@ vec4 preview_chart_color(PlotPixel pixel, vec4 premultiplied_plot) {
 }
 
 bool preview_cut_marker(vec2 local) {
-    return scene_hard_cut > 0u &&
+    return scene_observation_valid > 0u && scene_hard_cut > 0u &&
            all(greaterThanEqual(
                local,
                vec2(PREVIEW_CUT_MARKER_INSET)
