@@ -44,14 +44,8 @@
 //!TYPE float
 0.0
 
-//!PARAM astra_primaries
-//!DESC Linear input and output RGB (0 = BT.2020, 1 = BT.709, 2 = P3-D65, 3 = P3-DCI)
-//!TYPE DEFINE
-//!MINIMUM 0
-//!MAXIMUM 3
-0
-
 //!PARAM reference_white
+//!DESC Luminance of reference white in cd/m2
 //!TYPE float
 //!MINIMUM 1.0
 //!MAXIMUM 1000.0
@@ -63,6 +57,13 @@
 //!MINIMUM 0.0
 //!MAXIMUM 100000000.0
 1000.0
+
+//!PARAM astra_primaries
+//!DESC Linear input and output RGB (0 = BT.2020, 1 = BT.709, 2 = P3-D65, 3 = P3-DCI)
+//!TYPE DEFINE
+//!MINIMUM 0
+//!MAXIMUM 3
+0
 
 //!PARAM auto_exposure_anchor
 //!TYPE float

@@ -1,5 +1,19 @@
 // flores, a gamut mapping operator designed to preserve the creator's intent
 
+//!PARAM reference_white
+//!DESC Luminance of reference white in cd/m2
+//!TYPE float
+//!MINIMUM 1.0
+//!MAXIMUM 1000.0
+203.0
+
+//!PARAM contrast_ratio
+//!DESC Display contrast ratio (white / black, 0 for ideal black)
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 100000000.0
+1000.0
+
 //!PARAM flores_source
 //!DESC Linear source RGB profile (0 = bt2020, 1 = bt709, 2 = p3-d65, 3 = p3-dci)
 //!TYPE DEFINE
@@ -62,20 +76,6 @@
 //!MINIMUM 0.0
 //!MAXIMUM 1.0
 1.0
-
-//!PARAM reference_white
-//!DESC Luminance of reference white in cd/m2
-//!TYPE float
-//!MINIMUM 1.0
-//!MAXIMUM 1000.0
-203.0
-
-//!PARAM contrast_ratio
-//!DESC Display contrast ratio (white / black, 0 for ideal black)
-//!TYPE float
-//!MINIMUM 0.0
-//!MAXIMUM 100000000.0
-1000.0
 
 //!BUFFER FLORES_TRANSFORM
 //!VAR mat3 flores_rgb_axes
