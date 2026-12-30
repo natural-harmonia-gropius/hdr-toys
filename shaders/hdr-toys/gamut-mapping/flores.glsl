@@ -497,6 +497,17 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
     vec3 variance = luma * (1.0 - luma);
     float radius2 = 1.5 * dot(first * first, variance) / max(dot(variance, vec3(1.0)), 1e-12);
     float spare = max(1.0 - radius2, 0.0);
+
+    // Near a dark primary, a hue correction can lift the other channels
+    // enough to reverse a lightness ramp. Measure channel separation at
+    // the first fit. Dividing by Y and the RGB sum favors saturated colors
+    // with low luminance. Fade the extra weight at both black and high Y.
+    float level = max(dot(first, luma), 1e-10);
+    float floor_share = min(display_black() / level, 1.0);
+    vec3 spread = first - first.gbr;
+    float contrast = 0.5 * dot(spread, spread) / max(level * dot(first, vec3(1.0)), 1e-20);
+    float shadow = floor_share * (1.0 - floor_share) * contrast;
+
     float j_weight = 1.0;
     float hue_weight = 1.0;
     float regularization = REGULARIZATION;
@@ -513,7 +524,7 @@ vec3 solve(vec3 target, View view, vec3 raw, vec3 low, float high, vec3 first, v
             float light = dot(grad[0], grad[0]);
             float total = max(light + dot(grad[1], grad[1]) + dot(grad[2], grad[2]), 1e-20);
             float angular = dot(hue, hue) / total;
-            j_weight = 1.0 + (1.0 - light / total) / 3.0;
+            j_weight = (1.0 + (1.0 - light / total) / 3.0) * (1.0 + shadow);
             hue_weight = 1.0 + 0.25 * (1.0 - angular) + (HUE_PRIORITY - angular) * spare * spare;
             // Geometric over arithmetic mean of squared singular values,
             // cubed. As the metric loses rank, strengthen the RGB anchor.
